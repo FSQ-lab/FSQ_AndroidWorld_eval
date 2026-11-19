@@ -67,23 +67,40 @@ def test_multiple_runners_are_ambiguous_even_if_one_failed():
 
 
 
+class FixtureSettings(NS):
+    def model_copy(self, *, deep=False, update=None):
+        result = copy.deepcopy(self) if deep else copy.copy(self)
+        vars(result).update(update or {})
+        return result
+
+
+class FixtureAndroidPolicy(NS):
+    @classmethod
+    def model_validate(cls, value):
+        idle = value["uiautomator2_wait_for_idle_timeout_ms"]
+        if type(idle) is not int or not 0 <= idle <= 9_007_199_254_740_991:
+            raise ValueError("Invalid fixture Android policy")
+        return cls(uiautomator2_wait_for_idle_timeout_ms=idle)
+
+
 
 def request(tmp_path):
     workspace = tmp_path / "owned-workspace"
     return {"schemaVersion": 1, "settingsPath": str(workspace / ".fsq" / "config" / "config.android.yaml"),
             "workspace": str(workspace), "outputDir": str(tmp_path / "private-envelope"), "serial": "emulator-5554",
             "taskId": "fixture-task", "goal": "Exact initialized goal\nGeneric answer footer unchanged.", "appId": "fixture.app",
-            "maxActions": 3, "businessDeadlineMonotonic": 100.0, "provider": "github_copilot", "model": "gpt-6.1-sol"}
+            "maxActions": 3, "businessDeadlineMonotonic": 100.0, "provider": "github_copilot", "model": "gpt-6.1-sol",
+            "runtimeProfile": {"uiautomator2WaitForIdleTimeoutMs": 1000}}
 
 
 def fixture_bindings(tmp_path, *, steps=None, business_status="success", service_failure=False, after_execution=None, close_failure=False, handle_budget_denials=False, actions=None, kill_status="passed"):
     events = []
     workspace = tmp_path / "owned-workspace"
-    settings = NS(agent_runtime=NS(provider="github_copilot", model="gpt-6.1-sol", max_turns=100, reasoning_effort="mid", tracing_enabled=True),
-                  harness=NS(platform="android", android=NS(backend="uiautomator2", serial=None, app_id="fixture.app")),
+    settings = FixtureSettings(agent_runtime=NS(provider="github_copilot", model="gpt-6.1-sol", max_turns=100, reasoning_effort="mid", tracing_enabled=True),
+                  harness=NS(platform="android", android=NS(backend="appium_connect_agent", serial=None, app_id="fixture.app", uiautomator2_wait_for_idle_timeout_ms=None)),
                   workspace=NS(root_dir=workspace), output=NS(root_dir=workspace / ".fsq" / "runs" / "android", runs_dir=workspace / ".fsq" / "runs" / "android"),
                   runtime_secrets=NS(private_values=lambda: {"fixture": "secret-value"}),
-                  skills=object(), agent_context=object())
+                  skills=NS(content="Original native Skill"), agent_context=NS(content="Original native knowledge"))
     original_skills = settings.skills
     original_context = settings.agent_context
     def load(workspace_path, platform, **kwargs):
@@ -98,7 +115,6 @@ def fixture_bindings(tmp_path, *, steps=None, business_status="success", service
             if close_failure:
                 raise OSError("private close detail")
     def factory_builder(actual_settings, budget):
-        assert actual_settings is settings
         events.append(("harness_builder",))
         return lambda run_id: BudgetedAndroidHarness(NativeHarness(), budget)
     def runtime_factory(actual_settings, *, harness_factory):
@@ -116,8 +132,8 @@ def fixture_bindings(tmp_path, *, steps=None, business_status="success", service
             events.append(("execute", req))
             req.cancellation_check()
             assert req.record is False
-            assert req.settings.skills is original_skills
-            assert req.settings.agent_context is original_context
+            assert req.settings.skills == original_skills
+            assert req.settings.agent_context == original_context
             assert req.settings.harness.android.serial == "emulator-5554"
             if service_failure:
                 raise RuntimeError("credential=secret-value private goal")
@@ -142,7 +158,7 @@ def fixture_bindings(tmp_path, *, steps=None, business_status="success", service
             if after_execution:
                 after_execution()
             return NS(task_result=NS(model_dump=lambda **kwargs: copy.deepcopy(payload)))
-    bindings = NativeBindings(load, Agent, runtime_factory, Service, NS, NS, factory_builder, tmp_path / "readonly-fsq-source", validate_fixture_output)
+    bindings = NativeBindings(load, Agent, runtime_factory, Service, NS, NS, factory_builder, FixtureAndroidPolicy, tmp_path / "readonly-fsq-source", validate_fixture_output)
     return bindings, settings, events
 
 
@@ -217,12 +233,60 @@ def test_app_mismatch_and_noncanonical_config_fail_before_native_harness(tmp_pat
 def test_null_appid_retains_native_target_and_explicit_profile_is_applied(tmp_path):
     bindings, settings, events = fixture_bindings(tmp_path)
     req = request(tmp_path)
-    req.update(appId=None, runtimeProfile={"maxTurns": 8, "reasoningEffort": "high", "tracingEnabled": False}, userConfigRoot=str(tmp_path / "private-auth"))
+    req.update(appId=None, runtimeProfile={**req["runtimeProfile"], "maxTurns": 8, "reasoningEffort": "high", "tracingEnabled": False}, userConfigRoot=str(tmp_path / "private-auth"))
     result = asyncio.run(execute_worker(req, bindings=bindings, clock=lambda: 1))
     assert result["status"] == "completed"
-    assert settings.harness.android.app_id == "fixture.app"
-    assert (settings.agent_runtime.max_turns, settings.agent_runtime.reasoning_effort, settings.agent_runtime.tracing_enabled) == (8, "high", False)
+    effective = next(event[1].settings for event in events if event[0] == "execute")
+    assert effective.harness.android.app_id == settings.harness.android.app_id == "fixture.app"
+    assert effective.harness.android.serial == "emulator-5554"
+    assert effective.harness.android.uiautomator2_wait_for_idle_timeout_ms == 1000
+    assert result["nativeTarget"]["uiautomator2WaitForIdleTimeoutMs"] == 1000
+    assert (effective.agent_runtime.max_turns, effective.agent_runtime.reasoning_effort, effective.agent_runtime.tracing_enabled) == (8, "high", False)
+    assert (settings.agent_runtime.max_turns, settings.agent_runtime.reasoning_effort, settings.agent_runtime.tracing_enabled) == (100, "mid", True)
+    assert settings.harness.android.serial is None
+    assert settings.harness.android.uiautomator2_wait_for_idle_timeout_ms is None
     assert str(events[0][3]["user_config_root"]) == req["userConfigRoot"]
+
+
+def test_controlled_visual_authorization_is_run_local_and_preserves_provider_limits(tmp_path):
+    bindings, settings, events = fixture_bindings(tmp_path)
+    original = FixtureSettings(allow_provider_upload=False, frame_sensitivity="unknown", provider_available=False,
+                               budget=FixtureSettings(timeout_seconds=7.0, max_image_bytes=1024))
+    settings.harness.android.visual_assertion_policy = original
+    result = asyncio.run(execute_worker(request(tmp_path), bindings=bindings, clock=lambda: 1))
+    assert result["status"] == "completed"
+    effective = next(event[1].settings for event in events if event[0] == "execute")
+    policy = effective.harness.android.visual_assertion_policy
+    assert policy.allow_provider_upload is True
+    assert policy.frame_sensitivity == "non_sensitive"
+    assert policy.provider_available is False
+    assert (policy.budget.timeout_seconds, policy.budget.max_image_bytes) == (7.0, 1024)
+    policy.budget.max_image_bytes = 512
+    assert original.budget.max_image_bytes == 1024
+    assert original.allow_provider_upload is False
+    assert original.frame_sensitivity == "unknown"
+
+
+@pytest.mark.parametrize("profile", [None, {}, {"uiautomator2WaitForIdleTimeoutMs": None},
+    {"uiautomator2WaitForIdleTimeoutMs": True}, {"uiautomator2WaitForIdleTimeoutMs": 1000.0},
+    {"uiautomator2WaitForIdleTimeoutMs": "1000"}, {"uiautomator2WaitForIdleTimeoutMs": 0},
+    {"uiautomator2WaitForIdleTimeoutMs": 10000}])
+def test_invalid_idle_profile_never_loads_native_settings_or_constructs_a_harness(tmp_path, profile):
+    bindings, _, events = fixture_bindings(tmp_path)
+    req = request(tmp_path)
+    req["runtimeProfile"] = profile
+    with pytest.raises(ValueError):
+        asyncio.run(execute_worker(req, bindings=bindings, clock=lambda: 1))
+    assert events == []
+
+
+def test_missing_idle_profile_cannot_fall_back_to_ordinary_native_defaults(tmp_path):
+    bindings, _, events = fixture_bindings(tmp_path)
+    req = request(tmp_path)
+    del req["runtimeProfile"]
+    with pytest.raises(ValueError):
+        asyncio.run(execute_worker(req, bindings=bindings, clock=lambda: 1))
+    assert events == []
 
 
 def test_initial_deadline_prevents_even_native_settings_load(tmp_path):
@@ -318,4 +382,13 @@ def test_service_failure_never_fabricates_full_return_boundary(tmp_path):
     bindings, _, _ = fixture_bindings(tmp_path, service_failure=True)
     result = asyncio.run(execute_worker(request(tmp_path), bindings=bindings, clock=lambda: 1))
     assert not any(event["event"] == "native_execution_returned" for event in result["actionBudget"]["events"])
+    assert result["fsq"].get("completeDynamicExecutionReturned") is not True
+
+
+def test_legacy_backend_is_rejected_before_harness_construction(tmp_path):
+    bindings, settings, events = fixture_bindings(tmp_path)
+    settings.harness.android.backend = "uiautomator2"
+    result = asyncio.run(execute_worker(request(tmp_path), bindings=bindings, clock=lambda: 1))
+    assert result["status"] == "failed"
+    assert not any(event[0] == "harness_builder" for event in events)
     assert result["fsq"].get("completeDynamicExecutionReturned") is not True

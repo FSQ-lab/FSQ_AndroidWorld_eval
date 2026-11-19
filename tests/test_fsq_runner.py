@@ -92,6 +92,9 @@ def offline_episode(tmp_path, monkeypatch):
     monkeypatch.setattr(environment, "load_environment", lambda **kwargs: env)
     monkeypatch.setattr(environment, "restore_shared_assets", lambda *args: [])
     monkeypatch.setattr(environment, "close_environment", lambda current: events.append("environment_close"))
+    service = {"nodePath": "/fixture/node", "appiumEntry": "/fixture/appium/main.js", "root": "/fixture/managed"}
+    monkeypatch.setattr(runner, "managed_runtime_access", lambda identity: {
+        "runtime_read_roots": [], "runtime_write_roots": [], "runtime_environment": {}, "managed_service": service})
     spec = {"index": 0, "name": "FixtureRetrieval", "paramsSha256": "fixture", "maxSteps": 10,
             "maxActions": 10, "timeBudget": episode_time_budget(10)}
     template = tmp_path / "runtime" / "template" / ".fsq" / "config" / "config.android.yaml"
@@ -101,12 +104,14 @@ def offline_episode(tmp_path, monkeypatch):
         "settingsPath": str(template), "evaluatorSite": str(tmp_path / "isolated-site"),
         "fsqPython": "/fixture/python"}, "target": {"serial": "emulator-5556", "consolePort": 5556,
                                                     "grpcPort": 8556, "adbPath": "/fixture/adb"}}
+    manifest["runtimeProfile"] = {"uiautomator2WaitForIdleTimeoutMs": 1000}
     source = Path(runner.__file__).parent
     manifest["identities"] = {"evaluator": {"source": {"files": [
         {"path": name, "sha256": hashlib.sha256((source / name).read_bytes()).hexdigest()}
         for name in ("__init__.py", "fsq_worker.py", "fsq_native.py")
     ]}}, "androidWorld": {"oracleSourceRoots": [str(tmp_path / "retained-source")]},
-        "fsq": {"prefix": "/fixture/venv", "basePrefix": "/fixture/base", "package": {"path": "/fixture/fsq_agent"}}}
+        "fsq": {"prefix": "/fixture/venv", "basePrefix": "/fixture/base", "package": {"path": "/fixture/fsq_agent"}},
+        "managedRuntime": {"backend": "appium_connect_agent"}}
     monkeypatch.setattr(runner, "load_manifest", lambda *args: manifest)
     monkeypatch.setattr(runner, "load_authorization", lambda *args: {
         "resource": {"validUntilUnix": runner.time.time() + 100_000}})
@@ -117,7 +122,7 @@ def offline_episode(tmp_path, monkeypatch):
     for path in (manifest_path, authorization, readiness):
         path.write_text("{}")
     def execute(*, complete=True, answer=True, deadline=False, kill="succeeded", forced=False,
-                parse_error=False, archive_error=False, group_cleanup="settled"):
+                parse_error=False, archive_error=False, group_cleanup="settled", managed_cleanup="settled"):
         def worker(request, **kwargs):
             assert request["goal"] == Task.goal
             assert "params" not in request and "expected" not in request
@@ -157,7 +162,8 @@ def offline_episode(tmp_path, monkeypatch):
                                 "nativeTaskId": request["taskId"], "taskStatus": "inconclusive",
                                 "verificationObserved": True, "verificationStatus": "inconclusive"})
             response = {"schemaVersion": 1, "taskId": request["taskId"], "status": "completed",
-                        "nativeTarget": {"serial": request["serial"], "effectiveProvider": "github_copilot", "effectiveModel": "gpt-6.1-sol"},
+                        "nativeTarget": {"serial": request["serial"], "backend": "appium_connect_agent", "effectiveProvider": "github_copilot", "effectiveModel": "gpt-6.1-sol",
+                                         "uiautomator2WaitForIdleTimeoutMs": request["runtimeProfile"]["uiautomator2WaitForIdleTimeoutMs"]},
                         "fsq": {"completeDynamicExecutionReturned": complete, "status": "inconclusive",
                                 "taskResult": native_ref(task_path), "verification": native_ref(verification_path)},
                         "mainAnswer": {"status": "valid", "summary": "  exact value  ", "businessStatus": "inconclusive",
@@ -167,7 +173,9 @@ def offline_episode(tmp_path, monkeypatch):
                         "cleanup": {"closeReceipts": [], "deviceRestored": False}}
             process = {"exitCode": -15 if forced else 0, "businessDeadlineReached": deadline,
                        "terminated": forced, "killed": False, "workerExitObserved": True, "spawnCount": 1,
-                       "groupCleanup": group_cleanup, "pgid": 999999}
+                       "groupCleanup": group_cleanup, "pgid": 999999,
+                       "managedResources": {"schemaVersion": 1, "status": managed_cleanup, "baselineClear": True,
+                                            "observedServices": [], "terminalServices": [], "forced": False, "service": service}}
             runner.private_json(kwargs["process_receipt_path"], process)
             return {"process": process, "result": None if parse_error else response,
                     "resultError": {"type": "JSONDecodeError"} if parse_error else None,
@@ -317,3 +325,14 @@ def test_standalone_main_consumes_cleaned_episode_before_choosing_exit(
     if complete and not answer:
         assert record["fsq"]["mainAnswer"]["status"] == "failed"
         assert "summary" not in record["fsq"]["mainAnswer"]
+
+
+def test_settled_worker_with_unproven_managed_service_never_scores_or_tears_down(offline_episode):
+    execute, events, _ = offline_episode
+    record = execute(managed_cleanup="unknown")
+    assert record["workerProcess"]["groupCleanup"] == "settled"
+    assert record["evaluatorCalls"] == 0 and record["officialReward"] is None
+    assert "teardown" not in events
+    assert record["cleanupFailure"] is True
+    assert record["evaluatorNotCalled"] == "managed_resource_cleanup_unproven"
+    assert halt_reason(record) == "unknown_or_failed_cleanup"

@@ -1,6 +1,6 @@
 """One native FSQ episode; complete FSQ first, official terminal oracle second.
 
-This path never selects AMKernel/OMP/Appium and never rewrites an FSQ model loop.
+FSQ owns its managed Appium lifecycle; this path never selects AMKernel/OMP or rewrites an FSQ model loop.
 All device access requires independent review/model/resource approval AND a fresh
 FSQ-specific readiness receipt. Candidate preparation/inspection is separate.
 """
@@ -21,7 +21,8 @@ from fsq_androidworld_eval.fsq_manifest import (
 )
 from fsq_androidworld_eval.fsq_supervisor import artifact_reference, private_json, run_fsq_worker
 from fsq_androidworld_eval.lifecycle import episode_time_budget
-from fsq_androidworld_eval.fsq_evidence import EvidenceError, validate_native_evidence
+from fsq_androidworld_eval.fsq_evidence import EvidenceError, managed_resources_settled, validate_native_evidence
+from fsq_androidworld_eval.managed_runtime import managed_runtime_access
 
 
 def _reference(receipt: dict[str, Any]) -> None:
@@ -190,8 +191,11 @@ def _admit_episode(manifest_path: Path, project: Path, task_index: int,
     manifest = load_manifest(manifest_path, project)
     authorization = load_authorization(manifest_path, manifest, stage, authorization_path)
     validate_readiness(readiness_path, manifest_path, manifest, authorization)
-    if stage in {"calibrate", "run"}:
-        from fsq_androidworld_eval.fsq_campaign import validate_stage_report
+    from fsq_androidworld_eval.fsq_campaign import _diagnostic_grant, validate_stage_report
+    diagnostic = _diagnostic_grant(authorization)
+    if diagnostic is not None and (stage != "run" or task_index < diagnostic["startIndex"]):
+        raise PermissionError("episode outside diagnostic range")
+    if stage in {"calibrate", "run"} and diagnostic is None:
         if rehearsal_path is None:
             raise PermissionError("native rehearsal proof is required before this stage")
         validate_stage_report(rehearsal_path, "rehearse", manifest_path, manifest, authorization,
@@ -247,13 +251,16 @@ def run_episode(
         "campaignId": manifest["campaignId"], "manifestSha256": manifest_file_sha256(manifest_path),
         "readinessSha256": manifest_file_sha256(readiness_path),
         "authorizationSha256": authorization_digest(authorization),
+        "diagnosticContinuation": "diagnosticContinuation" in authorization,
+        "officialLeaderboardClaim": False,
         "episodeId": episode_id, "target": manifest["target"],
         "task": {"index": task_index, "name": spec["name"], "paramsSha256": spec["paramsSha256"]},
         "attempt": 1, "attemptStarted": False, "complete": False,
         "officialReward": None, "evaluatorCalls": 0, "fsq": None,
         "workerSpawnAttempted": False, "workerProcess": None, "evidenceFailure": None,
         "cleanup": {"taskTearDown": "not_started", "environment": "not_created",
-                    "nativeDeviceRestoration": "not_provided_by_close", "workerProcessGroup": "not_started"},
+                    "nativeDeviceRestoration": "not_provided_by_close", "workerProcessGroup": "not_started",
+                    "managedResources": "not_started"},
         "startedAtUnix": time.time(),
     }
     env = None
@@ -303,7 +310,9 @@ def run_episode(
             "serial": target["serial"], "taskId": episode_id, "goal": task.goal,
             "appId": _primary_app_id(task), "maxActions": spec["maxActions"],
             "businessDeadlineMonotonic": deadline, "provider": PROVIDER, "model": MODEL,
+            "runtimeProfile": dict(manifest["runtimeProfile"]),
         }
+        access = managed_runtime_access(manifest["identities"]["managedRuntime"])
         record["attemptStarted"] = True
         record["workerSpawnAttempted"] = True
         record["cleanup"]["workerProcessGroup"] = "unknown"
@@ -316,7 +325,11 @@ def run_episode(
             process_receipt_path=process_receipt_path,
             runtime_read_roots=[Path(manifest["identities"]["fsq"][key]) for key in ("prefix", "basePrefix")]
                                + [Path(manifest["identities"]["fsq"]["package"]["path"]),
-                                  Path(manifest["target"]["adbPath"]).resolve().parent],
+                                  Path(manifest["target"]["adbPath"]).resolve().parent]
+                               + access["runtime_read_roots"],
+            runtime_write_roots=access["runtime_write_roots"],
+            runtime_environment=access["runtime_environment"],
+            managed_service=access["managed_service"],
             cleanup_seconds=allocated["cleanupWindowSeconds"],
             grace_seconds=allocated["terminationGraceSeconds"],
         )
@@ -325,6 +338,8 @@ def run_episode(
         record["cleanup"]["workerProcessGroup"] = ("settled" if (
             record["workerProcess"].get("groupCleanup") == "settled"
             and record["workerProcess"].get("workerExitObserved") is True) else "unknown")
+        record["cleanup"]["managedResources"] = ("settled" if managed_resources_settled(
+            record["workerProcess"], access["managed_service"]) else "unknown")
         if record["workerProcess"] != outcome.get("process"):
             record["evidenceFailure"] = "process_receipt_mismatch"
             raise EvidenceError("trusted process receipt differs from worker envelope")
@@ -336,6 +351,10 @@ def run_episode(
             record["evidenceFailure"] = "worker_group_cleanup_unproven"
             record["evaluatorNotCalled"] = "worker_group_cleanup_unproven"
             raise EvidenceError("worker group cleanup is unproven")
+        if record["cleanup"]["managedResources"] != "settled":
+            record["evidenceFailure"] = "managed_resource_cleanup_unproven"
+            record["evaluatorNotCalled"] = "managed_resource_cleanup_unproven"
+            raise EvidenceError("Independent managed Appium resource cleanup is unproven")
         result = outcome["result"]
         proof = None
         if result is not None and result.get("fsq", {}).get("completeDynamicExecutionReturned") is True:
@@ -407,9 +426,13 @@ def run_episode(
             record["cleanup"]["workerProcessGroup"] = ("settled" if (
                 record["workerProcess"].get("groupCleanup") == "settled"
                 and record["workerProcess"].get("workerExitObserved") is True) else "unknown")
+            record["cleanup"]["managedResources"] = ("settled" if managed_resources_settled(
+                record["workerProcess"], access["managed_service"]) else "unknown")
             if process_receipt_path.is_file() and not process_receipt_path.is_symlink():
                 record["workerProcessReference"] = artifact_reference(process_receipt_path, output_dir)
-        worker_settled = not record["workerSpawnAttempted"] or record["cleanup"]["workerProcessGroup"] == "settled"
+        worker_settled = not record["workerSpawnAttempted"] or (
+            record["cleanup"]["workerProcessGroup"] == "settled"
+            and record["cleanup"]["managedResources"] == "settled")
         if task is not None and env is not None and initialization_started and worker_settled:
             try:
                 from fsq_androidworld_eval.environment import strict_snapshot_restores

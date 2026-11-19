@@ -13,6 +13,7 @@ nor the FSQ checkout is modified. Candidate inspection is not live qualification
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import dataclasses
 import hashlib
@@ -28,16 +29,23 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from fsq_androidworld_eval.lifecycle import episode_time_budget
+from fsq_androidworld_eval.managed_runtime import managed_runtime_identity
+from fsq_androidworld_eval.fsq_native import UIAUTOMATOR2_WAIT_FOR_IDLE_TIMEOUT_MS
 
 PROVIDER = "github_copilot"
 MODEL = "gpt-6.1-sol"
+BACKEND = "appium_connect_agent"
+RUNTIME_PROFILE = {"uiautomator2WaitForIdleTimeoutMs": UIAUTOMATOR2_WAIT_FOR_IDLE_TIMEOUT_MS}
+NATIVE_DEPENDENCIES = {"appium-connect-agent": ("0.1.0", "appium_connect_agent"),
+                       "Appium-Python-Client": ("6.0.8", "appium"), "openai": ("2.34.0", "openai")}
 SUITE_SIZE = 116
 GATE_NAMES = (
     "independentReview", "nativeProviderModelAuthentication", "targetResourceOwnership",
     "deviceReadiness", "qualification", "smoke", "campaignAuthorization",
 )
 PROTOCOL = {
-    "version": 2,
+    "version": 4,
+    "androidBackend": BACKEND,
     "taskRandomSeed": 30,
     "nTaskCombinations": 1,
     "useIdenticalParams": True,
@@ -48,7 +56,8 @@ PROTOCOL = {
         "capabilities": ["launch_app", "kill_app", "tap_on", "tap_at", "long_press_on", "input_text", "press_key", "swipe"],
         "reservation": "atomic_before_forward; failed_attempts_not_refunded; includes_setup_and_teardown",
         "inputText": "one_composite_capability: click, optional_clear_text, set_text; not_Appium_primitive_equivalent",
-        "exclusions": ["driver_construction_and_u2_connect", "implicit_u2_service_startup", "observation_and_context_backend_side_effects"],
+        "exclusions": ["driver_construction_and_automation_session_creation", "managed_Appium_and_UiAutomator2_service_startup",
+                       "observation_and_context_backend_side_effects", "native_session_and_managed_service_close"],
     },
     "timeBudget": {
         "allocator": "fsq_androidworld_eval.lifecycle.episode_time_budget",
@@ -70,17 +79,19 @@ PROTOCOL = {
     },
     "lifecycle": {
         "entry": "DynamicExecutionService(FsqAgent.from_settings(...)).execute(DynamicExecutionRequest(record=False))",
-        "preserve": ["original_FSQ_Skill", "original_observations", "native_uiautomator2", "original_kill_app"],
+        "preserve": ["original_FSQ_Skill", "original_observations", "native_appium_connect_agent", "original_kill_app"],
         "ordering": "official_evaluation_after_complete_native_FSQ_return_and_returned_internal_verification",
         "killRequiredForScoring": False,
         "killObservation": "real_dispatch_outcomes_and_observed_order_only; unobserved_main_final_order_is_unknown",
         "internalVerification": "private_FSQ_artifact_separate_from_official_reward",
         "officialReward": "official_AndroidWorld_evaluator_only_after_full_FSQ_returns",
+        "nativeCleanup": "native_harness_close_finally_closes_owned_Automation_session_and_managed_Appium_scope",
+        "managedSettlement": "independent_parent_OS_identity_receipt_after_native_return; no_live_owned_services_or_groups; forced_or_unknown_halts",
     },
     "retryPolicy": "one_attempt_per_task; no_automatic_retries_or_resume",
     "privacy": "goals_params_task_data_and_expected_values_are_evaluator_private; worker_receives_only_initialized_public_goal",
     "filesystemIsolation": "default_deny_host_file_data; explicit_runtime_and_worker_allowlist; canonical_oracle_and_result_roots_denied",
-    "workerCleanup": "trusted_process_receipt_before_parse_or_archive; group_settled_required; forced_or_unknown_halts",
+    "workerCleanup": "trusted_process_receipt_before_parse_or_archive; worker_group_and_independent_managed_resources_settled_required; forced_or_unknown_halts",
 }
 
 
@@ -296,10 +307,30 @@ def _fsq_snapshot() -> dict[str, Any]:
     if spec is None or spec.origin is None:
         raise ValueError("FSQ is unavailable in the requested interpreter")
     package = Path(spec.origin).resolve().parent
+    # Inspect declarations without importing the driver or constructing Runtime.
+    with (package / "models" / "_settings.py").open() as stream:
+        settings_tree = ast.parse(stream.read())
+    backend = None
+    for node in ast.walk(settings_tree):
+        if isinstance(node, ast.ClassDef) and node.name == "AndroidHarnessSettings":
+            for field in node.body:
+                if isinstance(field, ast.AnnAssign) and isinstance(field.target, ast.Name) and field.target.id == "backend":
+                    backend = ast.literal_eval(field.value)
+    if backend != BACKEND:
+        raise ValueError(f"unsupported native Android backend: {backend!r}")
+    dependencies = {}
+    for name, (version, module) in NATIVE_DEPENDENCIES.items():
+        distribution = _distribution(name)
+        if distribution["version"] != version:
+            raise ValueError(f"{name} must be exactly {version}")
+        dependency = importlib.util.find_spec(module)
+        if dependency is None or dependency.origin is None:
+            raise ValueError(f"missing installed dependency package: {module}")
+        dependencies[name] = {"distribution": distribution, "package": _tree_identity(Path(dependency.origin).resolve().parent)}
     # Package version and distribution version are intentionally not conflated.
-    result = {"package": _tree_identity(package), "distribution": _distribution("fsq-agent"),
+    result = {"package": _tree_identity(package), "distribution": _distribution("fsq-agent"), "backend": backend,
               "pythonVersion": sys.version, "executable": sys.executable, "prefix": sys.prefix,
-              "dependencies": {name: importlib.metadata.version(name) for name in ("uiautomator2", "openai")}}
+              "dependencies": dependencies}
     result["basePrefix"] = sys.base_prefix
     venv_config = Path(sys.prefix) / "pyvenv.cfg"
     result["venvConfigSha256"] = _file_hash(venv_config) if venv_config.is_file() else None
@@ -415,6 +446,7 @@ def _identities(project: Path, evaluator_site: Path, fsq_source: Path, fsq_pytho
                       "pythonPath": sys.executable, "pythonVersion": sys.version, "pythonSha256": _file_hash(Path(sys.executable))},
         "configurationParser": {"distribution": _distribution("PyYAML"),
                                 "package": _tree_identity(Path(importlib.util.find_spec("yaml").origin).parent)},
+        "runtimeProfile": {"values": dict(RUNTIME_PROFILE), "sha256": _digest(RUNTIME_PROFILE)},
         "androidWorld": {"source": android_source, "sourceRevisionObserved": _revision(project / "android_world"),
                          "sourceWorktree": _worktree_state(project / "android_world"),
                          "sourceSetupSha256": _file_hash(project / "android_world" / "setup.py"),
@@ -426,6 +458,7 @@ def _identities(project: Path, evaluator_site: Path, fsq_source: Path, fsq_pytho
         "nativeSettings": _settings_identity(settings_path),
         "nativeProviderMetadata": _provider_identity(),
         "adb": {"path": str(adb_path), "sha256": _file_hash(adb_path), "executed": False},
+        "managedRuntime": managed_runtime_identity(),
     }
     return identities, suite["tasks"]
 
@@ -461,6 +494,7 @@ def create_manifest(project: Path, evaluator_site: Path, fsq_source: Path, fsq_p
     manifest = {"schemaVersion": 1, "campaignId": campaign_id, "kind": "fsq_androidworld",
                 "status": "candidate_pending_independent_review", "protocol": json.loads(_json_bytes(PROTOCOL)),
                 "identities": identities,
+                "runtimeProfile": dict(RUNTIME_PROFILE),
                 "paths": {"project": str(project), "evaluatorSite": str(evaluator_site), "fsqSource": str(fsq_source),
                           "fsqPython": str(fsq_python), "settingsPath": str(settings_path)},
                 "target": {"serial": serial, "consolePort": console_port, "grpcPort": grpc_port, "adbPath": str(adb_path),
@@ -512,10 +546,12 @@ def load_manifest(path: Path, project: Path) -> dict[str, Any]:
         raise ValueError("manifest frozen byte identity mismatch")
     manifest = json.loads(data, object_pairs_hook=_unique_object,
                           parse_constant=lambda value: (_ for _ in ()).throw(ValueError("nonfinite manifest value")))
-    if not isinstance(manifest, dict) or set(manifest) != {"schemaVersion", "campaignId", "kind", "status", "protocol", "identities", "paths", "target", "tasks", "gates"}:
+    if not isinstance(manifest, dict) or set(manifest) != {"schemaVersion", "campaignId", "kind", "status", "protocol", "runtimeProfile", "identities", "paths", "target", "tasks", "gates"}:
         raise ValueError("invalid FSQ manifest shape")
     if type(manifest["schemaVersion"]) is not int or manifest["schemaVersion"] != 1 or manifest["kind"] != "fsq_androidworld" or manifest["status"] != "candidate_pending_independent_review":
         raise ValueError("not an FSQ pending candidate manifest")
+    if _json_bytes(manifest["runtimeProfile"]) != _json_bytes(RUNTIME_PROFILE):
+        raise ValueError("FSQ AndroidWorld runtime profile changed or is missing")
     if _json_bytes(manifest["protocol"]) != _json_bytes(PROTOCOL) or manifest["gates"] != {name: "pending" for name in GATE_NAMES}:
         raise ValueError("FSQ candidate protocol or pending gates changed")
     if not isinstance(manifest["campaignId"], str) or not manifest["campaignId"].strip():

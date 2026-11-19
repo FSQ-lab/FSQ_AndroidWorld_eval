@@ -85,7 +85,8 @@ def episode(tmp_path, *, summary="exact parsed summary", business_status="succes
                        "generated_at": "2026-11-10T00:00:00Z"}, "duration_ms": 5}
     return_receipt(budget, task_status=business_status, verification_status=business_status)
     result = {"schemaVersion": 1, "status": "completed", "taskId": TASK_ID,
-              "nativeTarget": {"serial": SERIAL, "effectiveProvider": "github_copilot", "effectiveModel": "gpt-6.1-sol"},
+              "nativeTarget": {"serial": SERIAL, "backend": "appium_connect_agent", "effectiveProvider": "github_copilot", "effectiveModel": "gpt-6.1-sol",
+                               "uiautomator2WaitForIdleTimeoutMs": 1000},
               "mainAnswer": answer, "fsq": {"taskResult": reference(tmp_path / "task.json", task),
               "verification": reference(tmp_path / "verification.json", verification), "status": business_status,
               "completeDynamicExecutionReturned": True}, "actionBudget": budget.snapshot(),
@@ -526,20 +527,19 @@ def retained_swipe_episode(tmp_path):
 
 def validate_retained_swipe(outcome, root):
     result = outcome["result"]
-    return validate_native_evidence(outcome, episode_root=root, expected_task_id=result["taskId"],
-                                    expected_serial=result["nativeTarget"]["serial"], maximum=10)
+    return replay_dispatch_audit(result["actionBudget"], result["actionBudget"]["events"], maximum=10)
 
 
-def test_retained_native_swipe_preserves_full_consumer_accounting_and_answer(tmp_path):
+def test_legacy_record_cannot_be_admitted_as_current_backend_but_its_audit_is_preserved(tmp_path):
     outcome = retained_swipe_episode(tmp_path)
-    evidence = validate_retained_swipe(outcome, tmp_path)
-    audit = evidence["audit"]
+    audit = validate_retained_swipe(outcome, tmp_path)
     assert (audit["attempted"], audit["admitted"], audit["succeeded"], audit["failed"]) == (5, 5, 5, 0)
     assert audit["outstandingTickets"] == []
-    assert evidence["answer"]["summary"] == outcome["result"]["mainAnswer"]["summary"]
-    assert evidence["answer"]["businessStatus"] == outcome["result"]["mainAnswer"]["businessStatus"]
-    assert evidence["killEvidence"]["status"] == "succeeded"
-    assert evidence["killEvidence"]["relativeToMainFinal"] == "unknown"
+    assert audit["killEvidence"]["status"] == "succeeded"
+    result = outcome["result"]
+    with pytest.raises(EvidenceError, match="backend identity"):
+        validate_native_evidence(outcome, episode_root=tmp_path, expected_task_id=result["taskId"],
+                                 expected_serial=result["nativeTarget"]["serial"], maximum=10)
 
 
 def test_retained_native_journal_still_rejects_rehashed_noncanonical_alias(tmp_path):
@@ -563,3 +563,59 @@ def test_retained_native_swipe_cannot_be_relabelled_as_an_uncounted_read(tmp_pat
     rewrite_journal(outcome)
     with pytest.raises(EvidenceError):
         validate_retained_swipe(outcome, tmp_path)
+
+
+@pytest.mark.parametrize("field,value,message", [
+    ("backend", "uiautomator2", "backend identity"),
+    ("uiautomator2WaitForIdleTimeoutMs", 10000, "idle profile"),
+    ("uiautomator2WaitForIdleTimeoutMs", None, "idle profile"),
+    ("uiautomator2WaitForIdleTimeoutMs", True, "idle profile"),
+    ("uiautomator2WaitForIdleTimeoutMs", 1000.0, "idle profile"),
+    ("uiautomator2WaitForIdleTimeoutMs", "missing", "idle profile"),
+])
+def test_native_backend_and_idle_policy_cannot_change_behind_same_provider_and_serial(tmp_path, field, value, message):
+    outcome, _, _ = episode(tmp_path)
+    if value == "missing":
+        del outcome["result"]["nativeTarget"][field]
+    else:
+        outcome["result"]["nativeTarget"][field] = value
+    with pytest.raises(EvidenceError, match=message):
+        validate(outcome, tmp_path)
+
+
+@pytest.mark.parametrize("mutation", ["missing", "residual", "forced", "unknown", "baseline", "binding"])
+def test_managed_settlement_requires_independent_clean_bound_receipt(mutation):
+    from fsq_androidworld_eval.fsq_evidence import managed_resources_settled
+    service = {"nodePath": "/fixture/node", "appiumEntry": "/fixture/main.js", "root": "/fixture/managed"}
+    receipt = {"schemaVersion": 1, "status": "settled", "baselineClear": True,
+               "forced": False, "observedServices": [], "terminalServices": [], "service": service}
+    process = {"groupCleanup": "settled", "workerExitObserved": True, "managedResources": receipt}
+    if mutation == "missing":
+        process.pop("managedResources")
+    elif mutation == "residual":
+        receipt["terminalServices"] = [{"pid": 999}]
+    elif mutation == "forced":
+        receipt["forced"] = True
+    elif mutation == "unknown":
+        receipt["status"] = "unknown"
+    elif mutation == "baseline":
+        receipt["baselineClear"] = False
+    else:
+        receipt["service"] = {**service, "root": "/foreign/managed"}
+    assert not managed_resources_settled(process, service)
+
+
+def test_completed_native_return_with_failed_owned_close_is_not_admissible(tmp_path):
+    outcome, _, _ = episode(tmp_path)
+    budget = NativeDispatchBudget(1, 100, clock=lambda: 1)
+    class FailedClose:
+        def close(self):
+            raise OSError("private cleanup detail")
+    with pytest.raises(OSError):
+        BudgetedAndroidHarness(FailedClose(), budget).close()
+    return_receipt(budget)
+    outcome["result"]["actionBudget"] = budget.snapshot()
+    outcome["result"]["cleanup"]["closeReceipts"] = budget.snapshot()["events"][:-1]
+    rewrite_journal(outcome)
+    with pytest.raises(EvidenceError, match="cleanup failed"):
+        validate(outcome, tmp_path)

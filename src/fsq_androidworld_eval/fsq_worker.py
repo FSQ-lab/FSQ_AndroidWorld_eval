@@ -17,11 +17,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from .fsq_native import NativeDeadlineExceeded, NativeDispatchBudget, build_native_harness_factory
+from .fsq_native import NativeDeadlineExceeded, NativeDispatchBudget, UIAUTOMATOR2_WAIT_FOR_IDLE_TIMEOUT_MS, build_native_harness_factory
 
 ANSWER_SOURCE = "agent_runtime.runner.tool_output.summary"
-REQUIRED_FIELDS = frozenset({"schemaVersion", "settingsPath", "workspace", "outputDir", "serial", "taskId", "goal", "appId", "maxActions", "businessDeadlineMonotonic", "provider", "model"})
-OPTIONAL_FIELDS = frozenset({"userConfigRoot", "runtimeProfile"})
+REQUIRED_FIELDS = frozenset({"schemaVersion", "settingsPath", "workspace", "outputDir", "serial", "taskId", "goal", "appId", "maxActions", "businessDeadlineMonotonic", "provider", "model", "runtimeProfile"})
+OPTIONAL_FIELDS = frozenset({"userConfigRoot"})
 
 
 def select_main_answer(task_result: dict[str, Any], *, validate_output: Callable[[Any], Any] | None = None) -> dict[str, Any]:
@@ -76,17 +76,18 @@ def validate_request(value: Any) -> dict[str, Any]:
     NativeDispatchBudget(value["maxActions"], value["businessDeadlineMonotonic"])
     if "userConfigRoot" in value and (not isinstance(value["userConfigRoot"], str) or not value["userConfigRoot"].strip()):
         raise ValueError("userConfigRoot must be an explicit nonempty path")
-    if "runtimeProfile" in value:
-        profile = value["runtimeProfile"]
-        if not isinstance(profile, dict) or set(profile) - {"maxTurns", "reasoningEffort", "tracingEnabled"}:
-            raise ValueError("Unsupported explicit runtime profile")
-        if "maxTurns" in profile and (type(profile["maxTurns"]) is not int or profile["maxTurns"] <= 0):
-            raise ValueError("maxTurns must be positive")
-        if "reasoningEffort" in profile and profile["reasoningEffort"] not in {"low", "mid", "high"}:
-            raise ValueError("Invalid reasoningEffort")
-        if "tracingEnabled" in profile and type(profile["tracingEnabled"]) is not bool:
-            raise ValueError("tracingEnabled must be boolean")
-    return dict(value)
+    profile = value["runtimeProfile"]
+    if not isinstance(profile, dict) or set(profile) - {"maxTurns", "reasoningEffort", "tracingEnabled", "uiautomator2WaitForIdleTimeoutMs"}:
+        raise ValueError("Unsupported explicit runtime profile")
+    if type(profile.get("uiautomator2WaitForIdleTimeoutMs")) is not int or profile["uiautomator2WaitForIdleTimeoutMs"] != UIAUTOMATOR2_WAIT_FOR_IDLE_TIMEOUT_MS:
+        raise ValueError("AndroidWorld requires an explicit 1000 ms UiAutomator2 idle profile")
+    if "maxTurns" in profile and (type(profile["maxTurns"]) is not int or profile["maxTurns"] <= 0):
+        raise ValueError("maxTurns must be positive")
+    if "reasoningEffort" in profile and profile["reasoningEffort"] not in {"low", "mid", "high"}:
+        raise ValueError("Invalid reasoningEffort")
+    if "tracingEnabled" in profile and type(profile["tracingEnabled"]) is not bool:
+        raise ValueError("tracingEnabled must be boolean")
+    return {**value, "runtimeProfile": dict(profile)}
 
 
 @dataclass(frozen=True)
@@ -99,6 +100,7 @@ class NativeBindings:
     execution_request_type: Any
     task_type: Any
     harness_factory_builder: Callable[..., Any]
+    android_settings_type: Any
     source_root: Path | None = None
     validate_output: Callable[[Any], Any] | None = None
 
@@ -109,9 +111,9 @@ def load_native_bindings() -> NativeBindings:
     from fsq_agent.agent import FsqAgent
     from fsq_agent.config import load_workspace_platform_settings
     from fsq_agent.execution.dynamic import DynamicExecutionRequest, DynamicExecutionService
-    from fsq_agent.models import AgentFinalOutput, Task
+    from fsq_agent.models import AgentFinalOutput, AndroidHarnessSettings, Task
     return NativeBindings(load_workspace_platform_settings, FsqAgent, create_coding_agent_runtime, DynamicExecutionService,
-                          DynamicExecutionRequest, Task, build_native_harness_factory,
+                          DynamicExecutionRequest, Task, build_native_harness_factory, AndroidHarnessSettings,
                           Path(fsq_agent.__file__).resolve().parent.parent, AgentFinalOutput.model_validate)
 
 
@@ -144,14 +146,23 @@ def _configure_settings(request: dict[str, Any], bindings: NativeBindings) -> An
     kwargs: dict[str, Any] = {}
     if "userConfigRoot" in request:
         kwargs["user_config_root"] = Path(request["userConfigRoot"]).expanduser().resolve()
-    settings = bindings.load_settings(workspace, "android", **kwargs)
-    if settings.harness.platform != "android" or settings.harness.android.backend != "uiautomator2":
-        raise ValueError("Worker requires the native Android uiautomator2 Harness")
+    settings = bindings.load_settings(workspace, "android", **kwargs).model_copy(deep=True)
+    if settings.harness.platform != "android" or settings.harness.android.backend != "appium_connect_agent":
+        raise ValueError("Worker requires the native Android appium_connect_agent Harness")
     settings.harness.android.serial = request["serial"]
     if request["appId"] is not None and settings.harness.android.app_id != request["appId"]:
         raise ValueError("Requested appId does not match the canonical native workspace target")
     # Preserve the official config's Skill, knowledge, prompt and secret objects.
-    profile = request.get("runtimeProfile", {})
+    profile = request["runtimeProfile"]
+    android_policy = bindings.android_settings_type.model_validate({
+        "uiautomator2_wait_for_idle_timeout_ms": profile["uiautomator2WaitForIdleTimeoutMs"],
+    })
+    settings.harness.android.uiautomator2_wait_for_idle_timeout_ms = android_policy.uiautomator2_wait_for_idle_timeout_ms
+    visual_policy = getattr(settings.harness.android, "visual_assertion_policy", None)
+    if visual_policy is not None:
+        # Host authorization is limited to this worker's controlled AndroidWorld fixtures.
+        settings.harness.android.visual_assertion_policy = visual_policy.model_copy(
+            update={"allow_provider_upload": True, "frame_sensitivity": "non_sensitive"})
     if "maxTurns" in profile:
         settings.agent_runtime.max_turns = profile["maxTurns"]
     if "reasoningEffort" in profile:
@@ -178,7 +189,8 @@ async def execute_worker(value: Any, *, bindings: NativeBindings | None = None, 
         response["nativeTarget"].update({"effectiveProvider": settings.agent_runtime.provider, "effectiveModel": settings.agent_runtime.model,
             "backend": settings.harness.android.backend, "appId": settings.harness.android.app_id,
             "maxTurns": settings.agent_runtime.max_turns, "reasoningEffort": settings.agent_runtime.reasoning_effort,
-            "tracingEnabled": settings.agent_runtime.tracing_enabled})
+            "tracingEnabled": settings.agent_runtime.tracing_enabled,
+            "uiautomator2WaitForIdleTimeoutMs": settings.harness.android.uiautomator2_wait_for_idle_timeout_ms})
         if settings.agent_runtime.provider != request["provider"] or settings.agent_runtime.model != request["model"]:
             response["error"] = {"type": "NativeTargetMismatch", "reason": "effective_provider_model_mismatch"}
             raise ValueError("Effective native provider/model mismatch")
@@ -222,7 +234,7 @@ async def execute_worker(value: Any, *, bindings: NativeBindings | None = None, 
     response["terminationReason"] = "deadline" if response["status"] == "deadline" else "action_budget" if any(event.get("reason") == "action_budget" for event in snapshot["events"]) else "native_execution_returned" if response["fsq"].get("completeDynamicExecutionReturned") else "native_worker_failure"
     response["cleanup"] = {"closeReceipts": [event for event in snapshot["events"] if event["event"].startswith("close_")],
                            "deviceRestored": False, "workerProcessExitRequiredBeforeOracle": True,
-                           "note": "FSQ owns Harness disposal; native u2 driver close is a no-op and does not restore device state. In-flight synchronous calls/construction require supervisor process-group termination."}
+                           "note": "FSQ owns session quit and managed Appium disposal; close does not restore device state. Parent-owned worker and independent managed-service settlement are required before the oracle."}
     if budget.journal is not None and budget.journal.exists():
         data = budget.journal.read_bytes()
         response["actionAudit"] = {"path": str(budget.journal), "sha256": hashlib.sha256(data).hexdigest(), "sizeBytes": len(data), "visibility": "evaluator_private"}

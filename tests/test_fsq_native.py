@@ -103,7 +103,6 @@ def test_setup_teardown_and_composite_text_each_consume_one_unit():
         harness.invoke_action(step(action, phase), None)
     assert budget.snapshot()["admitted"] == 3
     assert [event["phase"] for event in budget.snapshot()["events"] if event["event"] == "attempted"] == ["setup", "action", "teardown"]
-    assert budget.snapshot()["inputTextUnit"] == "composite_click_optional_clear_set_text"
     with pytest.raises(NativeActionBudgetExceeded):
         harness.invoke_action(step("kill_app", "teardown"), None)
     assert len(native.calls) == 3
@@ -136,9 +135,9 @@ def test_deadline_denies_before_forward_for_writes_and_reads():
     harness.invoke_action(step("ui_snapshot", "observation"), None)
     assert budget.snapshot()["admitted"] == 0
     now[0] = 6
-    for action in ("tap_at", "ui_snapshot"):
+    for action, kind in (("tap_at", "action"), ("ui_snapshot", "observation"), ("inspect_with_ai", "observation")):
         with pytest.raises(NativeDeadlineExceeded):
-            harness.invoke_action(step(action), None)
+            harness.invoke_action(step(action, kind), None)
     assert len(native.calls) == 1
     assert budget.snapshot()["deadlineExceeded"] is True
     assert budget.snapshot()["denied"] == 1
@@ -264,3 +263,54 @@ def test_deadline_and_bad_runid_prevent_factory_collaborator_construction(monkey
     with pytest.raises(ValueError):
         build_native_harness_factory(memory_settings(tmp_path), budget)("../outside")
     assert calls == []
+
+
+@pytest.mark.parametrize("action,kind", [("inspect_element", "observation"), ("inspect_with_ai", "observation"), ("assert_with_ai", "assertion")])
+@pytest.mark.parametrize("legacy_signature", [False, True])
+def test_native_read_surfaces_remain_available_after_write_budget_exhaustion(monkeypatch, tmp_path, action, kind, legacy_signature):
+    native = MemoryHarness()
+    native.action_space = lambda: [NS(driver_method=action, metadata={"executor_kind": "driver"})]
+    install_memory_factory_modules(monkeypatch, native)
+    if legacy_signature:
+        class LegacyFactory:
+            def create_harness(self, *, platform, harness_settings, artifact_store, ai_assertion_evaluator, runtime_secret_settings, app_id, serial):
+                return native
+        monkeypatch.setattr(sys.modules["fsq_agent.core"], "HarnessFactory", LegacyFactory)
+    budget = NativeDispatchBudget(1, 100, clock=lambda: 1)
+    harness = build_native_harness_factory(memory_settings(tmp_path), budget)("read-after-write")
+    try:
+        assert harness.invoke_action(step(action, kind), None) is native.result
+        assert budget.snapshot()["admitted"] == 0
+        harness.invoke_action(step("tap_at"), None)
+        with pytest.raises(NativeActionBudgetExceeded):
+            harness.invoke_action(step("tap_at"), None)
+        native.result = NS(status="passed", output={"observed": "current state"})
+        result = harness.invoke_action(step(action, kind), None)
+        assert result.output == {"observed": "current state"}
+        assert native.calls[-1][:2] == (action, kind)
+        assert budget.snapshot()["admitted"] == 1
+        assert budget.snapshot()["events"][-1]["countedWrite"] is False
+    finally:
+        harness.close()
+
+
+@pytest.mark.parametrize("positional_only", [False, True])
+def test_visual_policy_with_incompatible_factory_fails_before_creating_resources(monkeypatch, tmp_path, positional_only):
+    native = MemoryHarness()
+    calls, _ = install_memory_factory_modules(monkeypatch, native)
+    class IncompatibleFactory:
+        if positional_only:
+            def create_harness(self, visual_assertion_policy_resolver=None, /, **kwargs):
+                raise AssertionError("An incompatible factory must not run")
+        else:
+            def create_harness(self, *, platform, harness_settings, artifact_store, ai_assertion_evaluator, runtime_secret_settings, app_id, serial):
+                raise AssertionError("An incompatible factory must not run")
+    monkeypatch.setattr(sys.modules["fsq_agent.core"], "HarnessFactory", IncompatibleFactory)
+    settings = memory_settings(tmp_path)
+    settings.harness.android.visual_assertion_policy = object()
+    budget = NativeDispatchBudget(1, 100, clock=lambda: 1)
+    with pytest.raises(NativeBoundaryError, match="keyword-compatible visual_assertion_policy_resolver"):
+        build_native_harness_factory(settings, budget)("incompatible-visual")
+    assert calls == []
+    assert native.calls == []
+    assert not settings.output.runs_dir.exists()

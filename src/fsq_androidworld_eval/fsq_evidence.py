@@ -12,7 +12,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
-from .fsq_native import WRITE_ALIASES, WRITE_CAPABILITIES
+from .fsq_native import UIAUTOMATOR2_WAIT_FOR_IDLE_TIMEOUT_MS, WRITE_ALIASES, WRITE_CAPABILITIES
 
 ANSWER_SOURCE = "agent_runtime.runner.tool_output.summary"
 UNIT = "admitted_android_harness_write_capability_dispatch"
@@ -272,6 +272,18 @@ def _main_answer(task: dict) -> dict:
     return {"status": "valid", "source": ANSWER_SOURCE, "summary": output["summary"], "businessStatus": output["status"]}
 
 
+def managed_resources_settled(process: Any, expected_service: dict | None = None) -> bool:
+    """Consume only parent-owned managed-resource evidence, never worker claims."""
+    if not isinstance(process, dict):
+        return False
+    resources = process.get("managedResources")
+    return (isinstance(resources, dict) and type(resources.get("schemaVersion")) is int and resources["schemaVersion"] == 1
+            and resources.get("status") == "settled" and resources.get("baselineClear") is True
+            and resources.get("forced") is False and resources.get("terminalServices") == []
+            and isinstance(resources.get("observedServices"), list)
+            and (expected_service is None or resources.get("service") == expected_service))
+
+
 def validate_native_evidence(outcome: dict, *, episode_root: Path, expected_task_id: str,
                              expected_serial: str, maximum: int) -> dict:
     """Validate the supervisor result before or after artifact archival.
@@ -288,6 +300,10 @@ def validate_native_evidence(outcome: dict, *, episode_root: Path, expected_task
     target = result.get("nativeTarget")
     _require(isinstance(expected_serial, str) and bool(expected_serial) and isinstance(target, dict)
              and target.get("serial") == expected_serial, "Native serial identity mismatch")
+    _require(target.get("backend") == "appium_connect_agent", "Native Android backend identity mismatch")
+    _require(type(target.get("uiautomator2WaitForIdleTimeoutMs")) is int
+             and target["uiautomator2WaitForIdleTimeoutMs"] == UIAUTOMATOR2_WAIT_FOR_IDLE_TIMEOUT_MS,
+             "Native Android idle profile mismatch")
     fsq = result.get("fsq")
     _require(isinstance(fsq, dict) and fsq.get("completeDynamicExecutionReturned") is True, "Complete native execution is unproven")
     try:
@@ -326,4 +342,6 @@ def validate_native_evidence(outcome: dict, *, episode_root: Path, expected_task
              and returned["taskStatus"] == task["status"] and returned["verificationStatus"] == verification["status"], "Native return boundary contradicts TaskResult identity/verification")
     cleanup = result.get("cleanup")
     _require(isinstance(cleanup, dict) and _canonical(cleanup.get("closeReceipts")) == _canonical(audit["closeReceipts"]), "Harness close receipts differ from dispatch journal")
+    _require(not any(event["event"] == "close_failed" for event in audit["closeReceipts"]),
+             "Native Harness cleanup failed")
     return {"answer": answer, "killEvidence": audit["killEvidence"], "internalVerification": verification, "audit": audit}

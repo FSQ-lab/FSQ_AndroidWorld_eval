@@ -39,12 +39,16 @@ def reseal(path, mutate):
 @pytest.fixture
 def candidate(tmp_path, monkeypatch):
     monkeypatch.setattr(campaign.time, "time", lambda: NOW)
+    service = {"nodePath": "/fixture/node", "appiumEntry": "/fixture/main.js", "root": "/fixture/managed"}
+    monkeypatch.setattr(campaign, "managed_runtime_access", lambda identity: {"managed_service": service})
     names = list(campaign.CALIBRATION_TASKS) + [f"OfficialTask{i:03d}" for i in range(104)]
     manifest = {
         "campaignId": "offline-fsq-campaign",
-        "kind": "fsq_androidworld", "identities": {"nativeProviderMetadata": {"provider": "github_copilot", "model": "gpt-6.1-sol"}},
+        "kind": "fsq_androidworld", "identities": {"nativeProviderMetadata": {"provider": "github_copilot", "model": "gpt-6.1-sol"},
+                                                   "managedRuntime": {"service": service, "backend": "appium_connect_agent"}},
         "target": {"serial": "emulator-5560", "consolePort": 5560, "grpcPort": 8560, "adbPath": "/never-run/adb"},
         "paths": {"project": str(tmp_path), "evaluatorSite": str(tmp_path / "isolated-site")},
+        "runtimeProfile": {"uiautomator2WaitForIdleTimeoutMs": 1000},
         "tasks": [{"index": i, "name": name, "paramsSha256": campaign._digest({"fixture": i}),
                    "apps": ["clock"], "maxActions": 10, "maxSteps": 10,
                    "timeBudget": episode_time_budget(10)} for i, name in enumerate(names)],
@@ -119,7 +123,8 @@ def native_record(candidate, spec, root, *, reward=0.0, business_status="failed"
     snapshot = budget.snapshot()
     result = {"schemaVersion": 1, "taskId": task_id, "status": runtime_status,
         "nativeTarget": {"effectiveProvider": "github_copilot", "effectiveModel": "gpt-6.1-sol",
-                         "serial": candidate.manifest["target"]["serial"]},
+                         "serial": candidate.manifest["target"]["serial"], "backend": "appium_connect_agent",
+                         "uiautomator2WaitForIdleTimeoutMs": 1000},
         "fsq": {"completeDynamicExecutionReturned": True, "taskResult": native_ref(task_path),
                 "verification": native_ref(verification), "status": task_status},
         "mainAnswer": {"status": "failed", "source": campaign.ANSWER_SOURCE} if runner_failed else {
@@ -127,7 +132,10 @@ def native_record(candidate, spec, root, *, reward=0.0, business_status="failed"
             "source": campaign.ANSWER_SOURCE},
         "actionBudget": snapshot, "actionAudit": native_ref(audit), "cleanup": {"closeReceipts": []}}
     process = {"spawnCount": 1, "workerExitObserved": True, "exitCode": worker_exit, "terminated": False, "killed": False,
-               "groupCleanup": "settled", "businessDeadlineReached": False, "pgid": 999999}
+               "groupCleanup": "settled", "businessDeadlineReached": False, "pgid": 999999,
+               "managedResources": {"schemaVersion": 1, "status": "settled", "baselineClear": True,
+                                    "forced": False, "observedServices": [], "terminalServices": [],
+                                    "service": candidate.manifest["identities"]["managedRuntime"]["service"]}}
     process_path = put(private / "worker-process.json", process)
     outcome = {"process": process, "result": result}
     proof = validate_native_evidence(outcome, episode_root=root, expected_task_id=task_id,
@@ -1029,3 +1037,126 @@ def test_stage_preserves_actual_spawn_and_owned_cleanup_evidence_on_oserror(cand
         assert process["termination"]["outerExitObserved"] is (failure != "cleanup_wait")
         if failure == "cleanup_wait":
             assert process["termination"]["waitErrorType"] == "OSError"
+
+
+@pytest.mark.parametrize("mutation", ["residual", "binding", "backend"])
+def test_resealed_managed_resource_or_backend_mismatch_blocks_stage(candidate, mutation):
+    path = stage_report(candidate, "calibrate")
+    def change(record, outcome, root):
+        if mutation == "backend":
+            outcome["result"]["nativeTarget"]["backend"] = "uiautomator2"
+        else:
+            resource = outcome["process"]["managedResources"]
+            if mutation == "residual":
+                resource["terminalServices"] = [{"pid": 999, "pgid": 999}]
+            else:
+                resource["service"] = {**resource["service"], "root": "/unapproved/managed"}
+            record["workerProcess"] = outcome["process"]
+            process_path = root / record["workerProcessReference"]["path"]
+            put(process_path, record["workerProcess"])
+            record["workerProcessReference"] = ref(root, process_path)
+    rewrite_first_episode(candidate, path, change)
+    with pytest.raises(ValueError):
+        consume_stage(candidate, path, "calibrate")
+
+
+def diagnostic_args(candidate, *, start=30, continue_errors=True):
+    # Freeze historical qualification before issuing a new diagnostic lease.
+    candidate.manifest["identities"]["evaluator"] = {
+        "source": {"sha256": "old", "files": [
+            {"path": "fsq_campaign.py", "sha256": "old"},
+            {"path": "fsq_worker.py", "sha256": "worker"}]}}
+    put(candidate.manifest_path, candidate.manifest)
+    candidate.auth["manifestSha256"] = campaign._hash(candidate.manifest_path)
+    put(candidate.auth_path, candidate.auth)
+    readiness = campaign._load(candidate.readiness_path)
+    readiness.pop("identitySha256")
+    readiness["binding"] = campaign._binding(candidate.manifest_path, candidate.manifest, candidate.auth)
+    put(candidate.readiness_path, campaign._sealed(readiness))
+    references = {}
+    for name, path in (("manifest", candidate.manifest_path), ("authorization", candidate.auth_path),
+                       ("readiness", candidate.readiness_path)):
+        references[name] = {"path": str(path), "sha256": campaign._hash(path)}
+    candidate.manifest = copy.deepcopy(candidate.manifest)
+    candidate.manifest["identities"]["evaluator"]["source"]["files"][0]["sha256"] = "new"
+    candidate.manifest_path = put(candidate.root / "diagnostic-manifest.json", candidate.manifest)
+    candidate.auth = copy.deepcopy(candidate.auth)
+    candidate.auth.update(manifestSha256=campaign._hash(candidate.manifest_path),
+                          diagnosticContinuation={"startIndex": start, **references})
+    candidate.auth["resource"]["notBeforeUnix"] = 990
+    candidate.auth_path = put(candidate.root / "diagnostic-authorization.json", candidate.auth)
+    args = args_for(candidate, "run")
+    args.start_index = start
+    args.continue_on_task_error = continue_errors
+    return args
+
+
+@pytest.mark.parametrize("options", [{"evaluator_exception": True}, {"runner_failed": True},
+                                    {"worker_exit": 2}, {}])
+def test_diagnostic_suffix_preserves_errors_and_skips_old_tasks_and_gates(candidate, monkeypatch, options):
+    args = diagnostic_args(candidate)
+    def settle(record):
+        record["cleanup"]["managedResources"] = "settled"
+    calls = offline_execution(candidate, monkeypatch, first_native_options=options, mutate_record=settle)
+    original = candidate.readiness_path.read_bytes()
+    assert campaign.run_stage(args) == 2  # Never a qualified formal run.
+    report = campaign._load(Path(args.output) / "report.json")
+    assert [row["index"] for row in calls] == list(range(30, 116))
+    assert report["completedRange"] is True
+    assert report["diagnosticContinuation"] is True
+    assert report["qualified"] is False and report["officialLeaderboardClaim"] is False
+    assert report["haltReason"] is None
+    if options:
+        assert report["attempts"][0]["haltReason"]
+        assert report["attempts"][0]["operationalErrors"]
+    assert candidate.readiness_path.read_bytes() == original
+
+
+@pytest.mark.parametrize("failure", ["environment", "worker", "managed", "identity", "infrastructure"])
+def test_diagnostic_suffix_stops_on_isolation_or_global_failure(candidate, monkeypatch, failure):
+    args = diagnostic_args(candidate)
+    def mutate(record):
+        record["cleanup"]["managedResources"] = "settled"
+        if failure == "environment":
+            record["cleanup"]["environment"] = "unknown"
+        elif failure == "worker":
+            record["workerProcess"]["groupCleanup"] = "unknown"
+        elif failure == "managed":
+            record["cleanup"]["managedResources"] = "unknown"
+        else:
+            record["classification"] = "invalid_" + failure
+    calls = offline_execution(candidate, monkeypatch, first_native_options={"evaluator_exception": True}, mutate_record=mutate)
+    assert campaign.run_stage(args) == 2
+    report = campaign._load(Path(args.output) / "report.json")
+    assert len(calls) == 1 and calls[0]["index"] == 30
+    assert report["completedRange"] is False and report["haltReason"]
+
+
+def test_diagnostic_runtime_drift_cannot_reuse_old_qualification(candidate, monkeypatch):
+    args = diagnostic_args(candidate)
+    candidate.manifest["identities"]["evaluator"]["source"]["files"][1]["sha256"] = "changed-worker"
+    put(candidate.manifest_path, candidate.manifest)
+    candidate.auth["manifestSha256"] = campaign._hash(candidate.manifest_path)
+    calls = offline_execution(candidate, monkeypatch)
+    with pytest.raises(ValueError, match="runtime/oracle/task identity drift"):
+        campaign.run_stage(args)
+    assert not calls
+
+
+@pytest.mark.parametrize("start", [-1, 116])
+def test_diagnostic_rejects_invalid_range_before_spawn(candidate, monkeypatch, start):
+    args = diagnostic_args(candidate, start=start)
+    calls = offline_execution(candidate, monkeypatch)
+    with pytest.raises(ValueError, match="diagnostic continuation grant"):
+        campaign.run_stage(args)
+    assert not calls
+
+
+def test_diagnostic_requires_explicit_cli_and_grant(candidate, monkeypatch):
+    args = diagnostic_args(candidate)
+    args.start_index = None
+    args.continue_on_task_error = False
+    calls = offline_execution(candidate, monkeypatch)
+    with pytest.raises(ValueError, match="explicit diagnostic CLI"):
+        campaign.run_stage(args)
+    assert not calls

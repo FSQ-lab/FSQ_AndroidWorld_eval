@@ -21,7 +21,8 @@ import sys
 import time
 from typing import Any
 import uuid
-from fsq_androidworld_eval.fsq_evidence import EvidenceError, validate_native_evidence
+from fsq_androidworld_eval.fsq_evidence import EvidenceError, managed_resources_settled, validate_native_evidence
+from fsq_androidworld_eval.managed_runtime import managed_runtime_access
 
 CALIBRATION_TASKS = (
     "SystemWifiTurnOff", "SystemBrightnessMax", "ClockStopWatchRunning",
@@ -151,10 +152,60 @@ def _suite_specs(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     return specs
 
 
+def _diagnostic_grant(authorization: dict[str, Any]) -> dict[str, Any] | None:
+    grant = authorization.get("diagnosticContinuation")
+    if grant is None:
+        return None
+    if (not isinstance(grant, dict) or type(grant.get("startIndex")) is not int
+            or not 0 <= grant["startIndex"] < 116):
+        raise ValueError("invalid explicit diagnostic continuation grant")
+    return grant
+
+
+def _reused_readiness(path: Path, manifest_path: Path, manifest: dict[str, Any],
+                      authorization: dict[str, Any], grant: dict[str, Any], now: float) -> dict[str, Any]:
+    """Reuse a historical qualification, never relabel it as fresh qualification."""
+    references = {}
+    for name in ("manifest", "authorization", "readiness"):
+        reference = grant[name]
+        source = Path(reference["path"])
+        if source.is_symlink() or _hash(source) != reference["sha256"]:
+            raise ValueError("diagnostic reuse reference drift")
+        references[name] = source
+    if path.resolve() != references["readiness"].resolve():
+        raise ValueError("diagnostic readiness reference mismatch")
+    old_manifest = _load(references["manifest"])
+    old_auth = _load(references["authorization"])
+    if _diagnostic_grant(old_auth) is not None:
+        raise ValueError("diagnostic qualification reuse cannot be chained")
+    # Only the orchestration/diagnostic harness may change. Runtime, oracle,
+    # worker, task parameters, budgets and device identities stay byte-bound.
+    old_identity = json.loads(json.dumps(old_manifest))
+    new_identity = json.loads(json.dumps(manifest))
+    for value in (old_identity, new_identity):
+        evaluator = value["identities"]["evaluator"]
+        evaluator.pop("sourceWorktree", None)
+        source = evaluator["source"]
+        source.pop("sha256", None)
+        source["files"] = [row for row in source["files"]
+                           if row["path"] not in {"fsq_campaign.py", "fsq_runner.py"}]
+    if old_identity != new_identity:
+        raise ValueError("diagnostic reuse runtime/oracle/task identity drift")
+    report = _load(path)
+    completed = report.get("completedAtUnix")
+    if type(completed) not in (int, float) or not math.isfinite(completed) or completed > now:
+        raise ValueError("invalid historical qualification timestamp")
+    return validate_readiness(path, references["manifest"], old_manifest, old_auth, now=completed)
+
+
 def validate_readiness(path: Path, manifest_path: Path, manifest: dict[str, Any],
                        authorization: dict[str, Any], *, now: float | None = None) -> dict[str, Any]:
     """Offline FSQ-only consumer; unrelated historical receipts cannot pass."""
     _authorization_checks(manifest_path, manifest, authorization, time.time() if now is None else now)
+    grant = _diagnostic_grant(authorization)
+    if grant is not None:
+        return _reused_readiness(path, manifest_path, manifest, authorization, grant,
+                                 time.time() if now is None else now)
     report = _load(path)
     _check_seal(report)
     if report.get("kind") != READINESS_KIND or report.get("schemaVersion") != 1:
@@ -212,6 +263,8 @@ def halt_reason(record: dict[str, Any], *, errors: list[str] | None = None,
     if record.get("attemptStarted") is True:
         if not isinstance(process, dict) or process.get("groupCleanup") != "settled" or process.get("workerExitObserved") is not True:
             return "unknown_worker_cleanup"
+        if not managed_resources_settled(process):
+            return "unknown_managed_resource_cleanup"
         if process.get("terminated") or process.get("killed"):
             return "forced_worker"
     outer = outer_process if outer_process is not None else record.get("outerProcess", {})
@@ -288,11 +341,16 @@ def operational_errors(record: dict[str, Any], spec: dict[str, Any], manifest_sh
     if (process.get("spawnCount") != 1 or process.get("workerExitObserved") is not True
             or process.get("exitCode") != 0 or process.get("groupCleanup") != "settled"):
         errors.append("worker_exit")
+    service = managed_runtime_access(manifest["identities"]["managedRuntime"])["managed_service"]
+    if not managed_resources_settled(process, service):
+        errors.append("managed_resource_cleanup")
     if result.get("status") != "completed":
         errors.append("full_native_execution")
     target = result.get("nativeTarget", {})
     if target.get("effectiveProvider") != "github_copilot" or target.get("effectiveModel") != "gpt-6.1-sol":
         errors.append("native_model_identity")
+    if target.get("backend") != "appium_connect_agent":
+        errors.append("native_backend_identity")
     try:
         proof = validate_native_evidence(outcome, episode_root=episode_dir, expected_task_id=expected_id,
                                          expected_serial=manifest["target"]["serial"], maximum=spec["maxActions"])
@@ -319,6 +377,24 @@ def operational_errors(record: dict[str, Any], spec: dict[str, Any], manifest_sh
     except (OSError, ValueError, TypeError):
         errors.append("native_or_evaluator_artifacts")
     return errors
+
+
+def _diagnostic_can_continue(record: dict[str, Any], outer: dict[str, Any]) -> bool:
+    cleanup = record.get("cleanup", {})
+    process = record.get("workerProcess")
+    if (record.get("cleanupFailure") or cleanup.get("environment") != "closed"
+            or cleanup.get("taskTearDown") != "completed" or outer.get("forced")
+            or outer.get("errorType")):
+        return False
+    if record.get("classification") in {
+        "invalid_identity", "invalid_identity_drift", "invalid_authorization",
+        "invalid_readiness", "invalid_infrastructure", "invalid_outer_process",
+    }:
+        return False
+    return (cleanup.get("workerProcessGroup") == "settled"
+            and cleanup.get("managedResources") == "settled"
+            and isinstance(process, dict) and process.get("groupCleanup") == "settled"
+            and process.get("workerExitObserved") is True and managed_resources_settled(process))
 
 
 def _selected(manifest: dict[str, Any], stage: str) -> list[dict[str, Any]]:
@@ -809,17 +885,26 @@ def run_stage(args: argparse.Namespace) -> int:
     api = _runner_api()
     authorization = api.load_authorization(manifest_path, manifest, stage, authorization_path)
     _require_disposable(authorization)
+    start_index = getattr(args, "start_index", None)
+    continue_errors = getattr(args, "continue_on_task_error", False)
+    diagnostic = start_index is not None or continue_errors
+    grant = _diagnostic_grant(authorization)
+    if diagnostic:
+        if stage != "run" or grant is None or grant["startIndex"] != (start_index or 0):
+            raise ValueError("diagnostic run requires an exact explicit range authorization")
+    elif grant is not None:
+        raise ValueError("diagnostic authorization requires explicit diagnostic CLI flags")
     readiness_path = Path(args.readiness).absolute() if args.readiness else None
     if stage not in {"prepare-clock", "qualify"}:
         if readiness_path is None:
             raise ValueError("FSQ-only readiness is required")
         validate_readiness(readiness_path, manifest_path, manifest, authorization)
-    if stage in {"calibrate", "run"}:
+    if stage in {"calibrate", "run"} and not diagnostic:
         if not args.rehearsal:
             raise ValueError("fresh all-116 official rehearsal report is required")
         validate_stage_report(Path(args.rehearsal).absolute(), "rehearse", manifest_path, manifest,
                               authorization, readiness_path=readiness_path)
-    if stage == "run":
+    if stage == "run" and not diagnostic:
         if not args.calibration:
             raise ValueError("fresh original-12 native calibration report is required")
         validate_stage_report(Path(args.calibration).absolute(), "calibrate", manifest_path, manifest,
@@ -835,6 +920,10 @@ def run_stage(args: argparse.Namespace) -> int:
               "--authorization", str(authorization_path), "--result-root", str(output)]
     if readiness_path:
         common += ["--readiness", str(readiness_path)]
+    if diagnostic:
+        common += ["--start-index", str(start_index or 0)]
+        if continue_errors:
+            common += ["--continue-on-task-error"]
     for flag, value in (("--rehearsal", args.rehearsal), ("--calibration", args.calibration)):
         if value:
             common += [flag, str(Path(value).absolute())]
@@ -859,6 +948,8 @@ def run_stage(args: argparse.Namespace) -> int:
         _checkpoint(output, {"event": "stage_completed", success: report[success], "reportSha256": _hash(output / filename)})
         return 0 if report[success] else 2
     specs = _selected(manifest, stage)
+    if diagnostic:
+        specs = [spec for spec in specs if spec["index"] >= (start_index or 0)]
     episodes = output / "episodes"
     episodes.mkdir(mode=0o700)
     attempts, records = [], []
@@ -909,12 +1000,18 @@ def run_stage(args: argparse.Namespace) -> int:
             errors.append("outer_process_error")
         elif process.get("exitCode") != 0:
             errors.append("outer_process_exit")
+        task_halt = halt_reason(record, errors=errors, outer_process=process)
         row = {"attemptId": attempt_id, "task": _task_identity(spec), "directory": str(directory.relative_to(output)),
-               "outerProcess": process, "operationalErrors": errors, "artifacts": _artifact_rows(directory)}
+               "outerProcess": process, "operationalErrors": errors, "artifacts": _artifact_rows(directory),
+               "haltReason": task_halt}
         attempts.append(row)
         records.append(record)
         _checkpoint(output, {"event": "attempt_completed", **row, "classification": record.get("classification"), "officialReward": record.get("officialReward")})
-        halt = halt_reason(record, errors=errors, outer_process=process)
+        halt = task_halt
+        if halt and diagnostic and continue_errors and _diagnostic_can_continue(record, process):
+            _checkpoint(output, {"event": "task_error_continued", "task": _task_identity(spec),
+                                 "haltReason": halt, "operationalErrors": errors})
+            halt = None
         if halt:
             _checkpoint(output, {"event": "stage_halted", "reason": halt, "operationalErrors": errors})
             break
@@ -923,7 +1020,10 @@ def run_stage(args: argparse.Namespace) -> int:
         "prerequisites": prerequisites,
         "startedAtUnix": started, "completedAtUnix": time.time(), "taskCount": len(specs),
         "taskSetSha256": _digest([_task_identity(spec) for spec in specs]), "attempts": attempts,
-        "qualified": len(attempts) == len(specs) and not halt and all(not row["operationalErrors"] for row in attempts),
+        "diagnosticContinuation": diagnostic, "officialLeaderboardClaim": False,
+        "startIndex": start_index if diagnostic else None,
+        "completedRange": len(attempts) == len(specs) and not halt,
+        "qualified": not diagnostic and len(attempts) == len(specs) and not halt and all(not row["operationalErrors"] for row in attempts),
         "haltReason": halt, "summary": _summary(stage, attempts, records, len(specs))})
     _save(output / "report.json", report)
     _checkpoint(output, {"event": "stage_completed", "qualified": report["qualified"], "summary": report["summary"], "reportSha256": _hash(output / "report.json")})
@@ -938,6 +1038,10 @@ def _episode(args: argparse.Namespace) -> int:
     authorization_path = Path(args.authorization).absolute()
     authorization = api.load_authorization(manifest_path, manifest, args.stage, authorization_path)
     _require_disposable(authorization)
+    diagnostic = _diagnostic_grant(authorization) is not None
+    if diagnostic and (args.stage != "run" or getattr(args, "start_index", None) != authorization["diagnosticContinuation"]["startIndex"]
+                       or args.task_index < args.start_index):
+        raise ValueError("diagnostic episode outside explicit range")
     output = Path(args.output).absolute()
     if args.stage in {"prepare-clock", "qualify"}:
         output.mkdir(parents=True, exist_ok=False, mode=0o700)
@@ -950,12 +1054,12 @@ def _episode(args: argparse.Namespace) -> int:
         return 0 if report["qualified"] else 2
     readiness_path = Path(args.readiness).absolute()
     readiness = validate_readiness(readiness_path, manifest_path, manifest, authorization)
-    if args.stage in {"calibrate", "run"}:
+    if args.stage in {"calibrate", "run"} and not diagnostic:
         if not args.rehearsal:
             raise ValueError("fresh all-116 official rehearsal report is required")
         validate_stage_report(Path(args.rehearsal).absolute(), "rehearse", manifest_path, manifest,
                               authorization, readiness_path=readiness_path)
-    if args.stage == "run":
+    if args.stage == "run" and not diagnostic:
         if not args.calibration:
             raise ValueError("fresh original-12 native calibration report is required")
         validate_stage_report(Path(args.calibration).absolute(), "calibrate", manifest_path, manifest,
@@ -988,6 +1092,8 @@ def build_parser() -> argparse.ArgumentParser:
         child.add_argument("--rehearsal")
         child.add_argument("--calibration")
         child.add_argument("--result-root", action="append", default=[])
+        child.add_argument("--start-index", type=int, help="explicit diagnostic run suffix; requires diagnostic authorization")
+        child.add_argument("--continue-on-task-error", action="store_true", help="diagnostic only: continue task errors after proven cleanup")
         if name == "_episode":
             child.add_argument("--stage", choices=("prepare-clock", "qualify", "rehearse", "calibrate", "run", "smoke"), required=True)
             child.add_argument("--task-index", type=int)

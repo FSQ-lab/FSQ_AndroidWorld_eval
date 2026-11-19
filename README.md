@@ -2,6 +2,392 @@
 
 ## Native FSQ AndroidWorld experiment
 
+### R9 diagnostic continuation: all remaining 86 tasks completed
+
+The explicitly authorized suffix ran **index 30–115 exactly once**, without
+rerunning index 0–29, rehearsal, or calibration. It reused the original R9
+qualification under a new **1794810956–1794897356** resource grant and a new
+manifest freezing the changed diagnostic harness, with the same FSQ/SDK,
+AndroidWorld, device/app identity, tasks, runtime profile and budgets. The suffix
+completed **86/86**: **61 passed / 25 failed**, all 86 with official rewards and
+no new invalid classifications or operational errors. Its report deliberately
+has `diagnosticContinuation=true`, `completedRange=true`, `qualified=false`,
+`officialLeaderboardClaim=false`; process code **2** is expected for this mode.
+
+The original 30 plus suffix 86 form a **stitched diagnostic inventory, not a
+strict single-pass leaderboard result**: **83 passed / 32 failed /
+1 invalid_evaluator**. There are **115** valid rewards summing to **83**, and
+the original index 29 reward remains **null**. No task was retried or rescored.
+The original run report and all referenced artifacts remain unchanged.
+
+Evidence under the R9 root:
+`diagnostic-full-116/report.md`, `tasks.tsv`, `diagnostic-full-116.json`,
+`problem-triage.md`, `problem-triage.json`, and
+`terminal-resource-observation.json`. The triage separates actual tool errors
+and budget denials from model claims and unproven root-cause attribution.
+Overlapping observations include 19 problem tasks with action-budget denials,
+21 with target-resolution failures, 2 with max-turn termination, 3 with artifact
+path errors, 3 with unverified text acceptance, one mid-task closed Android
+session, and four native-success / official-zero disagreements. These are
+diagnostic observations, not proof that every limit/locator/evaluator is faulty.
+
+Terminal verification checked **13513** referenced artifact rows without
+byte/hash mismatches; no recorded owned process/group survivors, owned listeners
+or target ADB forwards remained, and NexusLauncher was visible. Shared
+**5037/5554/8554** services were retained. The exclusive device/native-account
+window was released early and all three coordinating windows were notified.
+Suffix `report.json` SHA256:
+`affd74ab4b3bef5d20b003acf43d18db90ad8a21a9d426d89f39bc5a71be6792`.
+
+### Explicit diagnostic suffix continuation
+
+`fsq-native-androidworld-campaign run --start-index 30 --continue-on-task-error`
+executes only the frozen suffix in a new output directory. Both options require
+an explicit `diagnosticContinuation` authorization with an exact `startIndex`
+and SHA256-bound historical `manifest`, `authorization`, and `readiness`
+references. Only `fsq_campaign.py` / `fsq_runner.py` orchestration bytes may
+change when reusing qualification; device/apps, AndroidWorld, FSQ/SDK, worker,
+settings, task parameters and budgets remain bound. Current device/app identity
+is checked before each episode. This mode skips rehearsal/calibration gates,
+does not rewrite historical qualification or prior episode artifacts, and does
+not retry any prior task. Default strict execution is unchanged.
+
+Reports explicitly set `diagnosticContinuation=true`, `qualified=false`, and
+`officialLeaderboardClaim=false`, even when `completedRange=true`. Each attempt
+retains its original result, `operationalErrors`, and `haltReason`. With
+`--continue-on-task-error`, isolated task errors continue only after teardown,
+environment close, worker exit/group settlement and managed-resource settlement
+are proven. Unknown cleanup, global identity/authorization/infrastructure
+failures, or a forced/unobservable outer process still stop dispatch. Diagnostic
+process exit remains 2 because the run is deliberately not strictly qualified.
+
+Offline verification: `tests/test_fsq_campaign.py`: **118 passed**.
+
+### R9 Darwin exit-race candidate: evaluator halted the formal run
+
+The fresh `fsq-idle1000-r9-i_u9vssa` candidate retained FSQ
+`316f394941d8d720920364868a25a54a9915d3ca`, SDK
+`5c57fb39e7c186a1ab08d5bb83ec9cbffcc96b83`, idle **1000 ms**, maxTurns
+**100**, and original action/time budgets. Its repaired supervisor SHA256 is
+`e9d3303ffe7849a9004f1022363c49e91c9adebcc851a9763f8ed22903cda79d`.
+The requested supervisor tests passed **178 / 1 skipped**, including a real
+unreaped-zombie argv EINVAL exit-race regression; independent forward/reverse
+repair reviews and two fresh candidate admission reviews had zero blockers.
+
+Fresh production sandbox Stopwatch and Responses probes, qualification, all
+**116** non-scoring rehearsals, and all original **12** calibration tasks passed
+their operational gates (calibration business outcomes **10 passed / 2 failed**).
+The formal run exited naturally with code **2**, `qualified=false`, after
+**30/116** attempts: **22 passed / 7 failed / 1 invalid_evaluator**. Its **29**
+valid official rewards sum to **22**; this is not a full-suite score.
+
+Index **29**, `MarkorDeleteAllNotes`, reached the official evaluator after native
+FSQ completed. The single evaluator call raised `RuntimeError`:
+`/storage/emulated/0/Documents/Markor is not a valid directory.` The recorded
+stack ends at `markor.py:is_successful:405` and
+`file_utils.py:get_file_list_with_metadata:516`; reward is null and the original
+halt is `invalid_evaluator`. Worker exit was **0**, worker group and managed
+resources settled, no signals/deadline, teardown completed, environment closed.
+The missing directory's cause was not investigated; no exclusive framework,
+agent, or SDK attribution is established. The remaining **86** tasks were not
+attempted. No business retry, resume, gate relaxation, or rescoring occurred.
+
+Evidence: `~/.local/share/fsq-androidworld-eval/fsq-idle1000-r9-i_u9vssa/`.
+Original `run/report.json` SHA256:
+`4c986a614c382ebe376b45585a7b337d915f2dc0ac128d1be961e3efbba8cabc`.
+`preparation/pipeline-terminal-observation.json` verified **4603** artifact
+rows without byte/hash mismatches, no recorded owned process/group survivors,
+no owned Appium listeners, no target ADB forwards, and NexusLauncher visible.
+Shared **5037/5554/8554** services were retained and the exclusive device/account
+window was released early. Historical R8 artifacts remain unchanged; no push.
+
+### Darwin exiting-process EINVAL identity handling
+
+Native process readers accept only positive signed-32-bit integer PIDs. A Darwin
+`KERN_PROCARGS2` **EINVAL** is not itself absence: a bounded fresh birth read must
+prove **ESRCH** or a **SZOMB** sample with the same birth/UID. A first libproc
+**EINVAL** similarly permits one native recheck, accepting only ESRCH or a fully
+validated zombie anchor. Persistent EINVAL, a live/reused PID, denied reads, or
+invalid parameters remain unknown/errors; no new signaling permission is granted.
+
+A real unreaped child reproduced `ps` state **Z** and raw argv **errno 22**.
+On this host a stable zombie's libproc birth read returned ESRCH, so the existing
+reader already recognized that stable case. The new pipe-coordinated regression
+instead forces exit between a real live birth sample and the real argv syscall,
+and proves the corrected identity observation is absent rather than permanently
+unknown. This demonstrates the race mechanism, not a unique historical R3/R8
+root-cause attribution. The two requested supervisor test modules passed:
+**178 passed, 1 skipped** (the existing opt-in native sandbox test).
+
+### R8 streaming-retry candidate: formal run stopped, not a full-suite result
+
+The fresh `fsq-idle1000-r8-4a2b2xsn` candidate used FSQ
+`316f394941d8d720920364868a25a54a9915d3ca` and the same locked SDK
+`5c57fb39e7c186a1ab08d5bb83ec9cbffcc96b83`. Fresh build/install byte identity,
+actual Skill loading, same-Session **1000 ms** idle and compound Pause assertion
+under the original **10 s** Control, native Responses probe, and two independent
+candidate admissions passed. MaxTurns **100**, v2 supervision, original budgets,
+and the prohibition on business-episode retries remained unchanged.
+
+Fresh qualification and all **116** non-scoring rehearsals passed. All original
+**12** single-attempt calibration tasks passed operational gates (**10 passed /
+2 failed** business outcomes). The formal run then exited naturally with code
+**2**, `qualified=false`, after **54/116** attempts: **37 passed / 16 failed /
+1 invalid_agent**. The **53** valid official rewards sum to **37.5**, including
+partial credit; this is a partial-run diagnostic, not a full-suite score.
+
+Index **53**, `RecipeDeleteMultipleRecipes`, halted with
+`unknown_or_failed_cleanup`. Its worker exited normally with code **0**, its
+group settled without signals or a business deadline, but managed-resource
+identity observation returned `process_identity_unknown`:
+`native_identity_unobserved` / `native_read_failed`, `OSError` errno **22** on
+PID **89831**. The evaluator was **not called** (`managed_resource_cleanup_unproven`),
+so this attempt has no reward. This evidence does not establish a backend leak
+or SSE failure. The remaining **62** tasks were not attempted; no retry, resume,
+rescoring, or reinterpretation of the original unknown-cleanup state occurred.
+
+Evidence remains under
+`~/.local/share/fsq-androidworld-eval/fsq-idle1000-r8-4a2b2xsn/`.
+The original `run/report.json` SHA256 is
+`3083c4573210159d553b6bf923e1c926d6ffc4d3ec04f398bbaa9a8b251241c0`.
+The initial terminal observation retained Broccoli in the foreground. An explicit
+post-stop Home action and separate `preparation/pipeline-release-observation.json`
+then verified NexusLauncher, **7918** artifact rows with no byte/hash mismatches,
+no recorded owned process/group survivors, no owned Appium listeners, and no
+target ADB forwards. Shared **5037/5554/8554** services were retained, and the
+exclusive device/native-account window was released early. Later physical
+resource clearance does not repair the original admission failure.
+
+### R7 idle1000 candidate: formal run stopped, not a full-suite result
+
+The fresh `fsq-idle1000-r7-nr7PuYQR` candidate used FSQ
+`ac0d3547772e39df55919edc1b70a4d6c63c1e6d`, SDK
+`5c57fb39e7c186a1ab08d5bb83ec9cbffcc96b83`, the actually loaded Android
+Skill, integer idle timeout **1000 ms**, maxTurns **100**, and the unchanged
+v2 supervisor and original budgets. Qualification and all **116** non-scoring
+rehearsals passed. The original **12** single-attempt calibration passed its
+operational gates with **10 passed / 2 failed** business outcomes.
+
+The formal run exited naturally with code **2**, `qualified=false`, after
+**13/116** single attempts (**10 passed / 3 failed**). Index 12,
+`ExpenseAddMultiple`, returned native status `error`; its Main runner recorded
+`Model backend operation failed.` and did not produce an exact successful Main
+summary. The original halt reason is `exact_main_summary`. The evaluator ran
+once for that attempt and returned reward **0**. The remaining **103** tasks
+were not attempted: no retry, resume, rescoring, or full-suite/leaderboard claim.
+
+Evidence remains under
+`~/.local/share/fsq-androidworld-eval/fsq-idle1000-r7-nr7PuYQR/`.
+The original `run/report.json` SHA256 is
+`aa6f58399d9395fb167389593f42af3fb84192f44d4744a7e491045afa6f1b23`.
+`preparation/pipeline-terminal-observation.json` verified **2394** artifact
+rows with no byte/hash mismatches, no owned process/group survivors, no owned
+Appium listeners, and no target ADB forwards. NexusLauncher was observed;
+the shared **5037/5554/8554** services were retained. The exclusive target and
+native-account window was released early; the stopped reports were not changed.
+
+### Current native backend: FSQ 0.3.2 / managed Appium
+
+New native candidates use `appium_connect_agent`, not Python `uiautomator2`.
+Freeze `appium-connect-agent==0.1.0`, `Appium-Python-Client==6.0.8`, the actual
+installed FSQ package/source, managed Appium **3.7.0** and UiAutomator2 driver
+**8.7.0**, plus the precise Node/JDK/SDK and linked-library identities. These are
+new protocol identities: do not rewrite or reuse the historical 0.1.2 manifests.
+
+FSQ owns its ephemeral loopback Appium server and Automation session. The
+evaluation Harness wrapper preserves capability-dispatch budgets and delegates
+normal session/server close to FSQ; it neither starts a shared Appium server nor
+issues a substitute application kill. Current FSQ exposes compact UI snapshots,
+not the old `read_element`/observation-redactor extension. Internal HTTP requests,
+session startup and text replacement/verification are not extra write units.
+
+`inspect_element`, `inspect_with_ai` (`inspectWithAI`, `step_kind="observation"`)
+and `assert_with_ai` are read/assertion capabilities, not counted write actions;
+they remain subject to the business deadline. For explicitly
+authorized, fixture-only AndroidWorld runs, the worker copies the run-local
+`AndroidVisualAssertionPolicy` with `allow_provider_upload=True` and
+`frame_sensitivity="non_sensitive"`. This authorizes current non-sensitive fixture
+pixels to reach the selected provider; it is not permission for personal/device
+content or general screenshot uploads. Shared FSQ settings remain unchanged.
+
+The native factory also supplies `visual_assertion_policy_resolver` for each
+current capture; setting the Settings property alone does not grant capture
+authorization. Existing provider-availability refusals and assertion budgets are
+preserved. These are trusted host runtime properties, not YAML, environment, or
+model-controlled tool arguments. Legacy FSQ without the policy property retains
+its old factory call. A runtime exposing the policy but lacking a keyword-compatible
+resolver parameter fails before evaluator/device resource construction rather
+than silently dropping the policy or retrying construction.
+
+`managed_runtime.py` freezes immutable installation bytes separately from mutable
+records/cache/tmp. Worker access includes only the approved runtime read roots,
+managed records/tmp/cache writes and the exact persistent account lock
+`~/Library/Application Support/appium-connect-agent/runtime.lock`; it never
+grants recursive HOME access. The retained stopped `records/service.json` has no
+PID/PGID and is not process-settlement evidence. Do not delete the account lock.
+
+Linked-library identities retain loader spellings, intermediate directory/file
+symlinks and canonical bytes. The exact OpenSSL `openssl.cnf` is frozen from
+`libcrypto`'s compiled `OPENSSLDIR`, not a recursive Homebrew configuration grant.
+Cryptex OS library reads mirror `/System/Library` and `/usr/lib`; mountpoint and
+disk-node probes receive metadata only. Appium's `APPIUM_HOME` writeability check
+receives directory-only, literal `file-write-data`: driver/package file writes,
+child creation, unlink and mode changes remain denied. No permission-check
+bypass or `/dev/dtracehelper` write grant is used.
+
+The trusted supervisor independently tracks the managed Appium service, including
+its separate PGID and reparented survivors. Worker-PGID exit alone is insufficient:
+before the oracle or task teardown, both worker and managed-resource settlement
+must be proven against the frozen service identity. Unknown or forced cleanup
+stops scheduling; pre-existing foreign services are never killed. Process/group
+settlement does not claim device-state restoration or general network isolation.
+
+Prepare a fresh isolated FSQ runtime and evaluator target, then freeze/inspect a
+new manifest and obtain fresh independent review, native model-call evidence and
+exclusive target/stage authorization. The subsequent sequence remains explicit
+clock preparation when needed, qualification, all-116 non-scoring rehearsal,
+original-12 calibration and all-116 single-attempt formal run. No automatic retry
+or resume is added. Every stage uses a new output directory.
+
+The targeted tests are `test_managed_runtime.py` and the `test_fsq_*` native
+modules. Run `test_fsq_native_integration.py` with the isolated current-FSQ
+interpreter; it exercises the real factory/tool/observation/write/close consumer
+using synthetic backend transport, with no device, model or official reward.
+Its B1 consumer checks exercise real FSQ capture/visual assertion routing with
+synthetic pixels and an in-memory evaluator, including privacy-gate passage,
+provider-unavailable preservation and assertions after the write budget is spent;
+they do not establish live model accuracy or authorize a benchmark launch.
+
+The `fsq032-appium-20261114T075944Z` candidate passed qualification and all 116
+non-scoring official rehearsals, then halted after 3 of the original 12 native
+calibration attempts. `SystemWifiTurnOff` returned official reward 1;
+`SystemBrightnessMax` returned 0; `ClockStopWatchRunning` was `invalid_agent`
+with no official reward. Its native execution returned, but managed Appium
+cleanup failed; the supervisor forced owned service/worker termination at the
+900-second business deadline. The original halt is
+`unknown_or_failed_cleanup`, not a scored task failure or completed calibration.
+No formal run started. Preserve these records; no retry/resume or reuse of the
+failed calibration gate is authorized. The calibration report SHA256 is
+`dda119d13ed0bb4256eb73d42d4aa77497ef08cf197233c03c971c499691878a`.
+
+Source-only lifecycle repair subsequently passed isolated verification: SDK
+Issue #30's public `Session.dispose(control=...)` contract passed independent
+audit and 12 selected tests; FSQ's pending-ownership and cleanup-failure
+propagation changes passed 227 tests plus independent SPEC audit; this Harness's
+native consumer checks passed 32 tests against the SDK/FSQ source overlay.
+`disposed` proves local/owned-managed settlement, not remote Session DELETE.
+Failures retain the same Session and continue only unfinished explicit cleanup.
+The audited SDK was subsequently committed locally on `master` as
+`2fb060c62bbf0fa563493ecd3a505ba23868fdd5` (`fix: dispose uncertain managed
+sessions`). The owner reports a clean tree, one commit ahead of `origin/master`,
+no push and no wheel. Consumption remains local-source-only under the confirmed
+integration gate; do not repoint the public FSQ dependency to an unpublished
+commit or treat it as a built candidate.
+
+FSQ's audited lifecycle repair is now locally committed as
+`8af223f1e4600c077ad37dd5b4965dd73afb322e` on
+`feat/android-appium-connect-agent`, parent
+`1e197c8deb32f4149f92cf2416f2f39eb7fcb450`; the owner reports a clean tree,
+ahead one, with no push. The approved `SPEC.md:399` boundary keeps the public
+`pyproject.toml` SDK pin at `b376d76187b1448580a428ac3ff11f2765b8be17` while
+allowing explicitly recorded local isolated consumption of SDK commit
+`2fb060c62bbf0fa563493ecd3a505ba23868fdd5` from
+`/Users/qunmi/Documents/FSQ_LAB/appium-connect-agent` (canonical origin
+`https://github.com/FSQ-lab/appium-connect-agent.git`). Candidate provenance must
+record this local SDK replacement and exact SHA: installing only the public
+dependency declaration does not produce the repaired SDK candidate. Existing
+227-test/full-audit evidence was reused; the SPEC delta independently passed
+with zero blockers. No build/install or new evaluation followed this status
+delivery. Candidate build/install, independent review and fresh execution
+authorization remain separate gates; the halted run is never repaired or resumed.
+
+### Fresh local-commit candidate - 2026-11-14
+
+The separately authorized `fsq032-disposal-20261114T132104Z` candidate installed
+FSQ `8af223f1e4600c077ad37dd5b4965dd73afb322e` and the explicit local SDK override
+`2fb060c62bbf0fa563493ecd3a505ba23868fdd5` into its own runtime. Independent
+identity/admission review, sandboxed no-model observation/close and a single
+native Responses probe passed. After source-pinned shared-map restoration,
+qualification passed with all 22 snapshots, then all 116 non-scoring rehearsals
+passed with zero official rewards.
+
+Original-12 calibration halted after 3 attempts with `native_runtime_error`:
+`SystemWifiTurnOff` reward 1, `SystemBrightnessMax` reward 0, and
+`ClockStopWatchRunning` reward 1. Each official oracle ran once. The Clock native
+TaskResult remained `error` despite successful verification and official reward;
+its `assert_visible` operation timed out with `response_unknown`, and subsequent
+guarded prepare failures left required evidence unavailable. These distinct
+outcomes must not be overwritten by the reward or derived report success label.
+
+The lifecycle fix did settle this real failure path: Clock close succeeded,
+worker exit was natural (153.477 seconds, exit 0), managed resources settled,
+supervisor signals were empty, teardown completed and the environment closed.
+Unlike the previous candidate, no deadline-forced cleanup or unknown settlement
+occurred. Formal run never started; calibration remains unqualified and cannot
+admit it. Original records remain immutable, with no business retry or resume.
+The target was returned to Launcher and released; SDK service state was stopped,
+with no ADB forwards, matching worker/Appium process or last-port listener.
+
+Evidence is retained under the candidate's owned directory in
+`~/.local/share/fsq-androidworld-eval/`, including `pipeline-terminal-handoff.json`,
+`halted-evidence-verification.json` and the original stage reports. Calibration
+report SHA256: `81524f3924ccbcb249d9dd69518efd44b2ef96f0f92c9a4f0e9abb7531bc0309`.
+
+
+### Explicit AndroidWorld idle profile - protocol 4
+
+New manifests freeze `runtimeProfile` as
+`{"uiautomator2WaitForIdleTimeoutMs":1000}` and bind its canonical SHA256 in
+`identities.runtimeProfile`. Reload/inspect rejects missing, additional or changed
+profile values, including a floating-point `1000.0`. Historical candidate files
+remain unchanged and cannot be resumed or rescored under this new protocol.
+
+The runner forwards that profile explicitly. Before constructing a native
+factory, the worker requires the exact built-in integer 1000, validates the
+single field through public `AndroidHarnessSettings`, and applies it to a deep
+copy of loaded Settings. The resolved app target, transient serial and original
+Skill/knowledge/authentication configuration are preserved; shared configuration
+and version-2 Workspace YAML are not changed. Existing explicit max-turn,
+reasoning and tracing overrides remain supported in worker requests.
+
+`nativeTarget.uiautomator2WaitForIdleTimeoutMs` records the effective FSQ typed
+policy, **not** an observed server setting. Evidence validation rejects a missing,
+mistyped or different policy before the official oracle can run. SDK and ordinary
+FSQ defaults remain None; this benchmark profile adds no timeout, retry, fallback
+or task/Clock special case.
+
+Candidate preparation, no-model FSQ backend smoke and the native model probe must
+consume the same frozen profile and exact reviewed local SDK/FSQ commits.
+Readiness binds the manifest/identity digests and independent review reference;
+that review must bind the corresponding native smoke proof. Qualification's
+official device/snapshot checks are not an additional FSQ inspection. Before a
+third fresh candidate is admitted, one leased, real FSQ-composed Session must
+prove an actual strict-integer server value of 1000 and a real Pause inspection
+success under the unchanged 10-second OperationControl, plus terminal cleanup.
+Unit checks alone do not establish that repair or authorize device/model use.
+
+Managed-process supervision retains the first `process_identity_unknown` failure
+in a bounded `managedResources.identityFailure` record: PID, baseline flag,
+controlled branch/read-phase/error codes and scalar identity differences. It
+does not store argv, command text, environment or arbitrary exception messages.
+This provenance does not clear uncertainty, relax ownership or authorize signals.
+Real macOS lifecycle tests coordinate OS samples with pipe barriers; reproducing
+a transition mechanism does not attribute an earlier run to that mechanism.
+
+Lifecycle observation separates the stable `(pid, birth, uid)` ownership anchor
+from mutable PPID, PGID and argv. Observations are stable, transitional, absent
+or unknown. New ancestry requires current native parent evidence and a parent
+birth check, never a stale `ps` edge. Owned transitions and escaped live children
+block settlement; they do not authorize group signals. Exact service and current
+group-member proofs remain mandatory, within the original polling and deadlines.
+When a registered group loses its live historical member anchor, positively
+owned, stable same-group members remain pending and are recorded only after
+every current member passes validation. A later normal observation must confirm
+a live historical member before signals are allowed. Foreign or unowned zombies
+still fail ownership checks; no new wait or deadline is introduced.
+
+### Historical native experiment records
+
 This is a separate `fsq_androidworld` experiment, not an AMKernel plugin or an
 extension of an old AMKernel acceptance. Its independent evidence lives in
 [`evidence/fsq-native-gpt61-corrected-20261110T043031Z`](evidence/fsq-native-gpt61-corrected-20261110T043031Z).
@@ -64,7 +450,7 @@ and [per-task original-evidence index](evidence/fsq-native-gpt61-corrected-20261
 The historical AMKernel83.1897 result below is unchanged and is not a
 single-variable comparison with this native FSQ experiment.
 
-### Native execution and measurement contract
+### Historical native execution and measurement contract (uiautomator2)
 
 - Execute the complete native `FsqAgent.from_settings` through
   `DynamicExecutionService.execute(DynamicExecutionRequest(record=False))`, including
@@ -327,6 +713,10 @@ actual start/stop requires a new exact-candidate seal and resource authorization
 
 ### Native change record
 
+- 2026-11-15: added the explicit protocol-4 AndroidWorld idle profile, strict
+  manifest/request/effective-policy checks and isolated typed Settings composition.
+  The affected offline native checks passed **349 tests**; real low-idle repair
+  proof and third-candidate resource/admission gates remain separate.
 - 2026-11-14: audited all 116 inherited task lifecycles and 75 command shapes;
   replaced the four SMS tasks' blanket `emu` refusal with exact-target authenticated
   gateway RPC, without enabling disabled phone/geo tasks or console administration.

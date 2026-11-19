@@ -13,6 +13,7 @@ import pytest
 
 from fsq_androidworld_eval import fsq_manifest as fm
 from fsq_androidworld_eval.lifecycle import episode_time_budget
+from test_managed_runtime import make_managed_installation
 
 
 def _put(path: Path, text: str) -> None:
@@ -21,7 +22,7 @@ def _put(path: Path, text: str) -> None:
 
 
 def _dist(site: Path, name: str, version: str) -> None:
-    root = site / f"{name}-{version}.dist-info"
+    root = site / f"{name.replace('-', '_')}-{version}.dist-info"
     _put(root / "METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
     _put(root / "WHEEL", "Wheel-Version: 1.0\nGenerator: offline-fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
     _put(root / "RECORD", f"{root.name}/METADATA,,\n{root.name}/WHEEL,,\n{root.name}/RECORD,,\n")
@@ -82,20 +83,25 @@ def _allocate_step_budget(complexity):
     fsq_source = tmp_path / "native-source"
     _put(fsq_source / "fsq_agent" / "__init__.py", "# metadata lookup never constructs runtime\n")
     _put(fsq_source / "fsq_agent" / "skill.md", "Keep original native kill semantics.\n")
-    _put(fsq_source / "pyproject.toml", '[project]\nname="fsq-agent"\nversion="0.1.2"\n')
+    _put(fsq_source / "fsq_agent" / "models" / "_settings.py", 'class AndroidHarnessSettings:\n    backend: str = "appium_connect_agent"\n')
+    _put(fsq_source / "pyproject.toml", '[project]\nname="fsq-agent"\nversion="0.3.2"\n')
     native_env = tmp_path / "native-venv"
     venv.EnvBuilder(with_pip=False, symlinks=True).create(native_env)
     native_site = native_env / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
     shutil.copytree(fsq_source / "fsq_agent", native_site / "fsq_agent")
-    _dist(native_site, "fsq_agent", "0.1.0a1")
-    _dist(native_site, "uiautomator2", "3.5.2")
-    _dist(native_site, "openai", "2.34.0")
+    _dist(native_site, "fsq_agent", "0.3.2")
+    for name, version, package in (("appium_connect_agent", "0.1.0", "appium_connect_agent"),
+                                   ("Appium-Python-Client", "6.0.8", "appium"), ("openai", "2.34.0", "openai")):
+        _dist(native_site, name, version)
+        _put(native_site / package / "__init__.py", 'raise AssertionError("offline freeze imported runtime dependency")\n')
+        _put(native_site / package / "runtime-data.json", '{"frozen":true}\n')
     workspace = tmp_path / "owned-workspace"
     settings = workspace / ".fsq" / "config" / "config.android.yaml"
     _put(settings, f'version: 2\nname: fixture\nroot_path: {workspace}\nplatform: android\ntarget:\n  app_id: fixture.app\nenv:\n  PRIVATE_VALUE: never-serialize-this-secret\n')
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
     _put(home / ".fsq" / "config.yaml", 'version: 3\nprovider:\n  type: deepseek\n  model: deepseek-chat\nworkspaces: []\n')
+    make_managed_installation(tmp_path, monkeypatch)
     adb = tmp_path / "adb"
     _put(adb, "a frozen binary identity, never executed\n")
     args = {"project": project, "evaluator_site": site, "fsq_source": fsq_source,
@@ -124,8 +130,14 @@ def test_prepare_load_real_isolated_suite_and_pending_target(candidate):
     assert manifest["target"]["provider"] == "github_copilot"
     assert manifest["target"]["model"] == "gpt-6.1-sol"
     assert manifest["identities"]["nativeProviderMetadata"]["provider"] == "deepseek"
-    assert manifest["identities"]["fsq"]["sourceCodeVersion"] == "0.1.2"
-    assert manifest["identities"]["fsq"]["distribution"]["version"] == "0.1.0a1"
+    assert manifest["identities"]["fsq"]["sourceCodeVersion"] == "0.3.2"
+    assert manifest["identities"]["fsq"]["distribution"]["version"] == "0.3.2"
+    assert manifest["identities"]["fsq"]["backend"] == "appium_connect_agent"
+    assert manifest["identities"]["managedRuntime"]["backend"] == "appium_connect_agent"
+    dependencies = manifest["identities"]["fsq"]["dependencies"]
+    assert "uiautomator2" not in dependencies
+    assert dependencies["appium-connect-agent"]["distribution"]["version"] == "0.1.0"
+    assert dependencies["Appium-Python-Client"]["distribution"]["version"] == "6.0.8"
     assert manifest["identities"]["adb"]["executed"] is False
     assert len(manifest["tasks"]) == 116
     assert len({task["name"] for task in manifest["tasks"]}) == 116
@@ -155,7 +167,7 @@ def test_old_manifest_and_seal_are_never_overwritten(candidate):
     assert candidate["output_path"].read_bytes() == before
 
 
-@pytest.mark.parametrize("mutation", ["model", "provider", "serial", "params", "budget", "gates", "profile"])
+@pytest.mark.parametrize("mutation", ["model", "provider", "serial", "params", "budget", "gates", "profile", "idle-profile", "missing-idle-profile", "float-idle-profile", "idle-profile-digest"])
 def test_manifest_mutations_fail_closed(candidate, mutation):
     value = _prepare(candidate)
     if mutation == "params":
@@ -166,6 +178,14 @@ def test_manifest_mutations_fail_closed(candidate, mutation):
         value["gates"]["deviceReadiness"] = "completed"
     elif mutation == "profile":
         value["protocol"]["lifecycle"]["oracleBeforeKill"] = True
+    elif mutation == "idle-profile":
+        value["runtimeProfile"]["uiautomator2WaitForIdleTimeoutMs"] = 10000
+    elif mutation == "missing-idle-profile":
+        del value["runtimeProfile"]
+    elif mutation == "float-idle-profile":
+        value["runtimeProfile"]["uiautomator2WaitForIdleTimeoutMs"] = 1000.0
+    elif mutation == "idle-profile-digest":
+        value["identities"]["runtimeProfile"]["sha256"] = "0" * 64
     else:
         value["target"][mutation] = "tampered"
     _reseal(candidate["output_path"], value)
@@ -355,3 +375,67 @@ def test_dirty_provenance_observation_does_not_refresh_an_index(tmp_path, monkey
     assert observed["status"] == "observed" and observed["dirty"] is True
     assert index.read_bytes() == before
     assert not (repo / ".git" / "index.lock").exists()
+
+
+@pytest.mark.parametrize("name", ["appium-connect-agent", "Appium-Python-Client"])
+def test_native_exact_backend_dependency_versions_fail_closed(candidate, name):
+    manifest = _prepare(candidate)
+    metadata = Path(manifest["identities"]["fsq"]["dependencies"][name]["distribution"]["metadata"]["path"]) / "METADATA"
+    metadata.write_text(metadata.read_text().replace("Version: " + manifest["identities"]["fsq"]["dependencies"][name]["distribution"]["version"], "Version: 999.0.0"))
+    with pytest.raises(ValueError, match="offline fsq identity probe failed"):
+        fm.load_manifest(candidate["output_path"], candidate["project"])
+    candidate["output_path"] = candidate["output_path"].with_name("new-version.json")
+    with pytest.raises(ValueError, match="offline fsq identity probe failed"):
+        _prepare(candidate)
+
+
+def test_old_python_uiautomator_backend_is_not_an_admissible_new_candidate(candidate):
+    manifest = _prepare(candidate)
+    for package in (candidate["fsq_source"] / "fsq_agent", Path(manifest["identities"]["fsq"]["package"]["path"])):
+        settings = package / "models" / "_settings.py"
+        settings.write_text(settings.read_text().replace("appium_connect_agent", "uiautomator2"))
+    candidate["output_path"] = candidate["output_path"].with_name("old-backend.json")
+    with pytest.raises(ValueError, match="offline fsq identity probe failed"):
+        _prepare(candidate)
+
+
+@pytest.mark.parametrize("name", ["appium-connect-agent", "Appium-Python-Client", "openai"])
+def test_full_native_dependency_source_bytes_are_frozen(candidate, name):
+    manifest = _prepare(candidate)
+    data = Path(manifest["identities"]["fsq"]["dependencies"][name]["package"]["path"]) / "runtime-data.json"
+    data.write_text('{"changed":true}\n')
+    with pytest.raises(ValueError, match="identity drift"):
+        fm.load_manifest(candidate["output_path"], candidate["project"])
+
+
+@pytest.mark.parametrize("part", ["node", "appium", "driver", "sdk", "java"])
+def test_managed_runtime_is_in_manifest_drift_gate(candidate, part):
+    manifest = _prepare(candidate)
+    identity = manifest["identities"]["managedRuntime"]
+    paths = {"node": Path(identity["node"]["path"]), "appium": Path(identity["appiumEntry"]),
+             "driver": Path(identity["driverHome"]["path"]) / "node_modules" / "appium-uiautomator2-driver" / "lib" / "driver.js",
+             "sdk": Path(identity["sdkRoot"]) / "platform-tools" / "adb", "java": Path(identity["java"]["path"]) / "release"}
+    path = paths[part]
+    path.write_text(path.read_text() + "\nchanged\n")
+    with pytest.raises(ValueError, match="identity drift"):
+        fm.load_manifest(candidate["output_path"], candidate["project"])
+
+
+def test_normal_stopped_managed_record_does_not_invalidate_candidate(candidate):
+    manifest = _prepare(candidate)
+    service = Path(manifest["identities"]["managedRuntime"]["root"]) / "records" / "service.json"
+    value = json.loads(service.read_text())
+    value.update(operation_id="another-normal-native-close", port=55282)
+    service.write_text(json.dumps(value))
+    assert fm.load_manifest(candidate["output_path"], candidate["project"]) == manifest
+
+
+def test_protocol_preserves_action_budget_and_answer_while_describing_managed_lifecycle():
+    assert fm.PROTOCOL["androidBackend"] == fm.BACKEND == "appium_connect_agent"
+    assert fm.PROTOCOL["actionBudget"]["formula"] == "int(10 * complexity)"
+    assert fm.PROTOCOL["actionBudget"]["reservation"] == "atomic_before_forward; failed_attempts_not_refunded; includes_setup_and_teardown"
+    assert fm.PROTOCOL["answerProfile"]["source"] == "agent_runtime.runner.tool_output.summary"
+    assert fm.PROTOCOL["answerProfile"]["name"] == "fsq_parsed_summary_answer"
+    assert "native_appium_connect_agent" in fm.PROTOCOL["lifecycle"]["preserve"]
+    assert "native_uiautomator2" not in fm.PROTOCOL["lifecycle"]["preserve"]
+    assert "independent_parent_OS_identity_receipt" in fm.PROTOCOL["lifecycle"]["managedSettlement"]

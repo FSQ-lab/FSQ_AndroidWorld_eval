@@ -1,13 +1,14 @@
 """FSQ-native dispatch accounting (no device imports at module import time).
 
-One unit is an admitted Android Harness write-capability dispatch, not a u2 or
-Appium primitive. input_text includes click/optional clear/set_text in one unit.
-Construction, u2 service startup, observation and assertion side effects are not
+One unit is an admitted Android Harness write-capability dispatch, not an
+Appium HTTP primitive. input_text replacement and verification remain one unit.
+Construction, managed service/session startup, observation and assertion side effects are not
 units. Setup/teardown are units; failures consume their reservation. Native
 perform_actions is unsupported, so no batching can bypass this boundary.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import os
@@ -23,7 +24,8 @@ WRITE_CAPABILITIES = {
     "press_key": "pressKey", "swipe": "swipe",
 }
 WRITE_ALIASES = {alias: name for name, alias in WRITE_CAPABILITIES.items()}
-READ_CAPABILITIES = frozenset({"assert_visible", "assert_not_visible", "assert_state", "assert_with_ai", "ui_snapshot", "screenshot", "read_element"})
+READ_CAPABILITIES = frozenset({"assert_visible", "assert_not_visible", "assert_state", "assert_with_ai", "ui_snapshot", "screenshot", "inspect_element", "inspect_with_ai"})
+UIAUTOMATOR2_WAIT_FOR_IDLE_TIMEOUT_MS = 1000
 
 
 class NativeBoundaryError(RuntimeError):
@@ -137,9 +139,9 @@ class NativeDispatchBudget:
                     "attempted": self._attempted, "admitted": self._admitted, "succeeded": self._succeeded, "failed": self._failed,
                     "denied": self._denied, "inFlight": len(self._pending), "deadlineMonotonic": self.deadline,
                     "deadlineExceeded": self._deadline_exceeded, "events": [dict(event) for event in self._events],
-                    "exclusions": ["driver_construction", "uiautomator2_service_startup", "observation_and_assertion_side_effects", "external_processes_and_direct_driver_access"],
+                    "exclusions": ["driver_construction", "managed_appium_service_and_session_startup", "observation_and_assertion_side_effects", "external_processes_and_direct_driver_access"],
                     "securityBoundary": False, "exhausted": self._admitted >= self.maximum,
-                    "inputTextUnit": "composite_click_optional_clear_set_text", "deviceRestoredByClose": False}
+                    "inputTextUnit": "one_input_text_capability_including_replacement_and_verification", "deviceRestoredByClose": False}
 
 
 class BudgetedAndroidHarness:
@@ -148,9 +150,6 @@ class BudgetedAndroidHarness:
     def __init__(self, native: Any, budget: NativeDispatchBudget):
         self.native = native
         self.dispatch_budget = budget
-
-    def configure_observation_redactor(self, redactor: Callable[[str], str]) -> None:
-        self.native.configure_observation_redactor(redactor)
 
     def capture_scope(self, callback: Any) -> Any:
         return self.native.capture_scope(callback)
@@ -188,7 +187,7 @@ class BudgetedAndroidHarness:
 
 
 def build_native_harness_factory(settings: Any, budget: NativeDispatchBudget) -> Callable[[str], Any]:
-    """Match DefaultCodingAgentRuntime._build_harness default collaborators exactly."""
+    """Use native collaborators with host authorization for controlled benchmark frames."""
     from fsq_agent.ai_services import build_ai_assertion_evaluator
     from fsq_agent.core import ArtifactStore, HarnessFactory
 
@@ -196,13 +195,29 @@ def build_native_harness_factory(settings: Any, budget: NativeDispatchBudget) ->
         budget.check_deadline()
         if not run_id or run_id in {".", ".."} or any(c in run_id for c in "/\\:\x00"):
             raise ValueError("Invalid native run ID")
+        create_harness = HarnessFactory().create_harness
+        visual_kwargs: dict[str, Any] = {}
+        visual_policy = getattr(settings.harness.android, "visual_assertion_policy", None)
+        if visual_policy is not None:
+            parameters = inspect.signature(create_harness).parameters
+            resolver = parameters.get("visual_assertion_policy_resolver")
+            accepts_resolver = (
+                resolver is not None and resolver.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            ) or (
+                resolver is None and any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
+            )
+            if not accepts_resolver:
+                raise NativeBoundaryError("Native FSQ visual policy requires a keyword-compatible visual_assertion_policy_resolver")
+            # The supervisor authorizes fixture-only AndroidWorld frames, not general user screenshots.
+            visual_policy = visual_policy.model_copy(update={"allow_provider_upload": True, "frame_sensitivity": "non_sensitive"})
+            visual_kwargs["visual_assertion_policy_resolver"] = lambda _context, _sequence: visual_policy
         store = ArtifactStore(settings.output.runs_dir / run_id, secret_values=tuple(settings.runtime_secrets.private_values().values()))
         evaluator = build_ai_assertion_evaluator(settings)
         try:
-            native = HarnessFactory().create_harness(platform=settings.harness.platform,
+            native = create_harness(platform=settings.harness.platform,
                 harness_settings=settings.harness, artifact_store=store,
                 ai_assertion_evaluator=evaluator, runtime_secret_settings=settings.runtime_secrets,
-                app_id=settings.harness.android.app_id, serial=settings.harness.android.serial)
+                app_id=settings.harness.android.app_id, serial=settings.harness.android.serial, **visual_kwargs)
         except BaseException as exc:
             # Native factory owns construction-failure resource cleanup. It does
             # not expose per-resource close receipts, so do not invent them.
